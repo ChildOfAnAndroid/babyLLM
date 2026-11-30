@@ -10,14 +10,17 @@ Runs Flask in background threads while sharing bot state in memory.
 
 import asyncio
 import concurrent.futures
+import hashlib
 import hmac
 import inspect
+import json
 import logging
 import os
 import stat
 import threading
 import time
 
+import discord
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from werkzeug.serving import make_server
@@ -231,6 +234,50 @@ class WebAdapter(PlatformAdapter):
         return entries
 
 
+    def _private_request_error(self):
+        """Authenticate the existing loopback bridge without exposing its secret."""
+        path = os.environ.get("BBY_PRIVATE_CHAT_TOKEN_FILE", "SHKAIRA/soul/private-chat-token")
+        if not path or not os.path.exists(path):
+            return jsonify(status="unavailable"), 404
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                    raise ValueError("unsafe token file")
+                token = os.read(fd, 129).decode("ascii").strip()
+            finally:
+                os.close(fd)
+            supplied = request.headers.get("Authorization", "")
+            if len(token) < 32 or len(token) > 128 or not hmac.compare_digest(supplied, "Bearer " + token):
+                return jsonify(status="unauthorized"), 401
+        except (OSError, UnicodeError, ValueError):
+            return jsonify(status="unavailable"), 503
+        if request.remote_addr not in {"127.0.0.1", "::1"}:
+            return jsonify(status="unauthorized"), 403
+        return None
+
+    @staticmethod
+    def _private_discord_payload(data):
+        """Admit one exact posted message, never a free-form send destination."""
+        fields = {"channel_id", "guild_id", "parent_message_id", "parent_content", "access_digest",
+                  "subject", "excerpt", "context"}
+        if not isinstance(data, dict) or set(data) - fields or fields - {"context"} - set(data):
+            raise ValueError("invalid reply fields")
+        for key in ("channel_id", "guild_id", "parent_message_id"):
+            value = data[key]
+            if not isinstance(value, str) or not value.isascii() or not value.isdigit() or not 0 < int(value) < 2 ** 64:
+                raise ValueError("invalid Discord id")
+        digest = data["access_digest"]
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            raise ValueError("invalid access digest")
+        for key, limit in (("parent_content", 2000), ("subject", 600),
+                           ("excerpt", 8000), ("context", 2000)):
+            value = data.get(key, "")
+            if not isinstance(value, str) or len(value) > limit or (key != "context" and not value.strip()):
+                raise ValueError("invalid reply text")
+        return {**data, "context": data.get("context", "")}
+
     def _setup_routes(self):
         """Set up Flask API endpoints"""
 
@@ -424,25 +471,9 @@ class WebAdapter(PlatformAdapter):
         @self.app.post("/api/private/say")
         def private_say():
             """Optional authenticated local chat, without public avatar speech."""
-            path = os.environ.get("BBY_PRIVATE_CHAT_TOKEN_FILE", "SHKAIRA/soul/private-chat-token")
-            if not path or not os.path.exists(path):
-                return jsonify(status="unavailable"), 404
-            try:
-                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                try:
-                    info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-                        raise ValueError("unsafe token file")
-                    token = os.read(fd, 129).decode("ascii").strip()
-                finally:
-                    os.close(fd)
-                supplied = request.headers.get("Authorization", "")
-                if len(token) < 32 or len(token) > 128 or not hmac.compare_digest(supplied, "Bearer " + token):
-                    return jsonify(status="unauthorized"), 401
-            except (OSError, UnicodeError, ValueError):
-                return jsonify(status="unavailable"), 503
-            if request.remote_addr not in {"127.0.0.1", "::1"}:
-                return jsonify(status="unauthorized"), 403
+            error = self._private_request_error()
+            if error is not None:
+                return error
             data = request.get_json(silent=True) or {}
             text = data.get("text") if isinstance(data, dict) else None
             if not isinstance(text, str) or not text.strip() or len(text) > 4096 or text.lstrip().startswith("!"):
@@ -457,6 +488,31 @@ class WebAdapter(PlatformAdapter):
                 return jsonify(status="unavailable"), 504
             except Exception:
                 return jsonify(status="unavailable"), 503
+
+        @self.app.post("/api/private/discord-reply")
+        def private_discord_reply():
+            """Reply as Baby to one authenticated ICHARIS2 post, without broadcast."""
+            error = self._private_request_error()
+            if error is not None:
+                return error
+            try:
+                data = self._private_discord_payload(request.get_json(silent=True))
+            except ValueError:
+                return jsonify(status="invalid"), 400
+            if hasattr(self.bot, "has_explicit_web_opt_out") and self.bot.has_explicit_web_opt_out("private_bridge"):
+                return jsonify(status="opted_out"), 403
+            try:
+                result = self._run_on_bot_loop(
+                    asyncio.wait_for(self._handle_private_discord_reply_async(data), timeout=180),
+                    timeout=185,
+                )
+                return jsonify(result), 200 if result.get("status") == "ok" else 503
+            except concurrent.futures.TimeoutError:
+                # A send may already have reached Discord. The caller keeps its
+                # existing at-most-once receipt and must not automatically retry.
+                return jsonify(status="unknown", reason="reply_timed_out"), 504
+            except Exception:
+                return jsonify(status="unknown", reason="reply_unavailable"), 503
 
         @self.app.get("/api/bbybook")
         def get_bbybook():
@@ -821,6 +877,145 @@ class WebAdapter(PlatformAdapter):
 
         print("[WebAdapter] Animation loops started")
 
+    def _pack_private_reply_prompt(self, data):
+        """Keep the subject and source beginning inside Baby's real token window."""
+        cog = self.bot.cog
+        tokenizer = self.bot.librarian.tokenizer
+        window = int(getattr(self.bot, "MAXwindow", getattr(self.bot, "chatWindowMAX", 512)))
+        if window < 32:
+            raise ValueError("context window unavailable")
+
+        def prepared(text):
+            # Use the same transformations _generate_and_reply will apply.
+            return cog._ensure_british_english_prompt_hint(cog._ensure_baby_prompt_suffix(text))
+
+        def prefix(text, fits):
+            text = text.strip()
+            if fits(text):
+                return text
+            low, high = 0, len(text)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if fits(text[:middle].rstrip() + "…"):
+                    low = middle
+                else:
+                    high = middle - 1
+            shortened = text[:low].rstrip()
+            # Prefer a complete word, while also supporting text without spaces.
+            boundary = max(shortened.rfind(" "), shortened.rfind("\n"))
+            if boundary > len(shortened) // 2:
+                shortened = shortened[:boundary]
+            result = shortened.rstrip() + "…" if shortened else ""
+            while result and not fits(result):
+                shortened = shortened[:-1].rstrip()
+                result = shortened + "…" if shortened else ""
+            return result
+
+        subject = prefix(data["subject"], lambda text: len(tokenizer.encode(text)) <= max(8, window // 4))
+        context = prefix(data["context"], lambda text: len(tokenizer.encode(text)) <= max(0, window // 6))
+
+        def compose(excerpt):
+            parts = ["icharis2: " + subject, "Source excerpt:\n" + excerpt]
+            if context:
+                parts.append("Context:\n" + context)
+            parts.append("What do you think, baby?")
+            return "\n\n".join(parts)
+
+        excerpt = prefix(data["excerpt"], lambda text: len(tokenizer.encode(prepared(compose(text)))) <= window)
+        prompt = compose(excerpt)
+        input_tokens = len(tokenizer.encode(prepared(prompt)))
+        if not subject or not excerpt or input_tokens > window:
+            raise ValueError("source does not fit the context window")
+        return prompt, {
+            "input_tokens": input_tokens,
+            "context_window": window,
+            "context_truncated": any((subject != data["subject"].strip(),
+                                      excerpt != data["excerpt"].strip(),
+                                      context != data["context"].strip())),
+        }
+
+    async def _verified_private_parent(self, data):
+        """Fetch and verify the exact bot post and Baby's current channel access."""
+        baby_id = getattr(getattr(self.bot, "user", None), "id", None)
+        if not baby_id:
+            raise ValueError("Baby identity unavailable")
+        channel_id = int(data["channel_id"])
+        # Match ICHARIS2's reviewed channel_access_digest against a fresh raw
+        # Discord read. Cached channel objects cannot establish current privacy.
+        raw_channel = await self.bot.http.get_channel(channel_id)
+        if (str(raw_channel.get("id")) != data["channel_id"]
+                or str(raw_channel.get("guild_id")) != data["guild_id"]
+                or raw_channel.get("type") != 0
+                or not isinstance(raw_channel.get("permission_overwrites"), list)):
+            raise ValueError("reviewed channel unavailable")
+        rules = sorted((str(rule.get("id")), int(rule.get("type")),
+                        str(rule.get("allow")), str(rule.get("deny")))
+                       for rule in raw_channel["permission_overwrites"])
+        if not any(key == data["guild_id"] and kind == 0 and int(deny) & 1024
+                   for key, kind, _, deny in rules):
+            raise ValueError("channel is not explicitly private")
+        digest = hashlib.sha256(json.dumps(rules, separators=(",", ":")).encode()).hexdigest()
+        if not hmac.compare_digest(digest, data["access_digest"]):
+            raise ValueError("reviewed channel access changed")
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            channel = await self.bot.fetch_channel(channel_id)
+        guild = getattr(channel, "guild", None)
+        if getattr(channel, "id", None) != channel_id or str(getattr(guild, "id", "")) != data["guild_id"]:
+            raise ValueError("channel does not match")
+        member = getattr(guild, "me", None)
+        if member is None:
+            raise ValueError("Baby membership unavailable")
+        permissions = channel.permissions_for(member)
+        can_send = (permissions.send_messages_in_threads if isinstance(channel, discord.Thread)
+                    else permissions.send_messages)
+        if not (permissions.view_channel and permissions.read_message_history and can_send):
+            raise ValueError("channel access unavailable")
+        parent = await channel.fetch_message(int(data["parent_message_id"]))
+        if (str(getattr(parent, "id", "")) != data["parent_message_id"]
+                or getattr(getattr(parent, "channel", None), "id", None) != channel_id
+                or str(getattr(getattr(parent, "guild", None), "id", "")) != data["guild_id"]
+                or not getattr(getattr(parent, "author", None), "bot", False)
+                or getattr(parent.author, "id", None) == baby_id
+                or parent.content != data["parent_content"]):
+            raise ValueError("parent does not match")
+        return parent
+
+    async def _handle_private_discord_reply_async(self, data):
+        try:
+            await self._verified_private_parent(data)
+        except Exception:
+            return {"status": "not_sent", "reason": "parent_unverified"}
+        try:
+            prompt, metadata = self._pack_private_reply_prompt(data)
+            reply = await self._handle_web_chat_async(
+                author="private_bridge", text=prompt, raw_data={}, require_generated_reply=True,
+            )
+            if not isinstance(reply, str) or not reply.strip() or len(reply) > 2000:
+                raise ValueError("invalid generated reply")
+        except Exception:
+            return {"status": "not_sent", "reason": "generation_unavailable"}
+        try:
+            # Permissions and the parent may have changed during generation.
+            parent = await self._verified_private_parent(data)
+        except Exception:
+            return {"status": "not_sent", "reason": "parent_changed"}
+        try:
+            sent = await parent.reply(reply.strip(), allowed_mentions=discord.AllowedMentions.none(),
+                                      mention_author=False)
+            message_id = str(getattr(sent, "id", ""))
+            author_id = str(getattr(getattr(sent, "author", None), "id", ""))
+            if (not message_id.isdigit() or int(message_id) <= 0
+                    or author_id != str(self.bot.user.id)
+                    or str(getattr(getattr(sent, "channel", None), "id", "")) != data["channel_id"]
+                    or str(getattr(getattr(sent, "reference", None), "message_id", "")) != data["parent_message_id"]):
+                raise ValueError("reply receipt incomplete")
+        except Exception:
+            return {"status": "unknown", "reason": "reply_delivery_uncertain"}
+        return {"status": "ok", "message_id": message_id, "author_id": author_id,
+                "parent_message_id": data["parent_message_id"], "channel_id": data["channel_id"],
+                **metadata}
+
     def _run_on_bot_loop(self, coro, timeout: float = 180.0):
         """Run a coroutine on the bot's event loop from Flask's thread."""
         loop = getattr(self.bot, "loop", None)
@@ -830,7 +1025,7 @@ class WebAdapter(PlatformAdapter):
         return future.result(timeout=timeout)
 
     async def _handle_web_chat_async(
-        self, *, author: str, text: str, raw_data: dict
+        self, *, author: str, text: str, raw_data: dict, require_generated_reply: bool = False
     ) -> str:
         """Async work for /api/say executed on the Discord bot event loop."""
         author_key = str(author or "").strip().lower() or "web_user"
@@ -917,12 +1112,23 @@ class WebAdapter(PlatformAdapter):
             command_name="babyllm",
         )
 
+        def generation_text(result):
+            if require_generated_reply and (
+                not isinstance(result, tuple) or len(result) < 2 or result[0] is None
+                or not isinstance(result[1], str) or not result[1].strip()
+            ):
+                raise RuntimeError("generation unavailable")
+            return self._extract_generation_text(result)
+
         if hasattr(self.bot, "generation_queue"):
             response_future = asyncio.get_running_loop().create_future()
 
             async def set_result(result):
                 if not response_future.done():
-                    response_future.set_result(self._extract_generation_text(result))
+                    try:
+                        response_future.set_result(generation_text(result))
+                    except RuntimeError as error:
+                        response_future.set_exception(error)
 
             await try_queue_generation(self.bot, 
                 (
@@ -935,13 +1141,17 @@ class WebAdapter(PlatformAdapter):
             try:
                 reply = await asyncio.wait_for(response_future, timeout=180)
             except asyncio.TimeoutError:
+                if require_generated_reply:
+                    raise
                 reply = "... (thinking too hard, sorry!)"
         else:
             if hasattr(self.bot, "cog"):
                 patch_cog_generation(self.bot)
                 result = await self.bot.cog._generate_and_reply(fake_ctx, text, 50)
-                reply = self._extract_generation_text(result)
+                reply = generation_text(result)
             else:
+                if require_generated_reply:
+                    raise RuntimeError("generation unavailable")
                 reply = "hi! :)"
 
         return to_british_english(str(reply))
