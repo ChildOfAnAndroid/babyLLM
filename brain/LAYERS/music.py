@@ -8,6 +8,8 @@ import time
 import torch
 from torch import nn
 
+from brain.optimizer import BoundedRMS
+
 
 class Ear(nn.Module):
     def __init__(self):
@@ -37,7 +39,7 @@ class SenseLearner:
     def __init__(self, path, net):
         self.path = Path(path)
         self.net = net.cpu()
-        self.optim = torch.optim.Adam(self.net.parameters(), lr=0.0003)
+        self.optim = BoundedRMS(self.net.parameters(), lr=.0003, betas=(.9, .999), weight_decay=0.)
         self.updates = self.filter_updates = self.switch_updates = 0
         self.status = "ready"
         self.pending = None
@@ -45,7 +47,18 @@ class SenseLearner:
         if self.path.exists() or marker.exists():
             saved = torch.load(self.path, map_location="cpu", weights_only=True)
             self.net.load_state_dict(saved["net"], strict=True)
-            self.optim.load_state_dict(saved["optim"])
+            # Adam and BoundedRMS both accumulate raw squared gradients.
+            # Keep the existing betas, counters and tensors, including inactive filters.
+            optim = saved["optim"]
+            for state in optim["state"].values():
+                if "exp_avg_sq" in state:
+                    state["hessian"] = state.pop("exp_avg_sq")
+            self.optim.load_state_dict(optim)
+            for name, value in self.net.state_dict().items():
+                original = saved["net"][name]
+                if value.dtype != original.dtype or not torch.equal(value, original):
+                    raise RuntimeError(f"Failed to preserve {self.path.suffix} parameter {name}")
+            print(f"[{self.path.suffix}] BoundedRMS restored, {len(saved['net'])} tensors verified")
             self.updates, self.filter_updates, self.switch_updates = saved["counts"]
         else:
             self.save()
@@ -54,6 +67,7 @@ class SenseLearner:
     def save(self):
         temp = Path(str(self.path) + ".tmp")
         torch.save(dict(net=self.net.state_dict(), optim=self.optim.state_dict(),
+                        optimizer=type(self.optim).__name__,
                         counts=(self.updates, self.filter_updates, self.switch_updates)), temp)
         os.replace(temp, self.path)
 
