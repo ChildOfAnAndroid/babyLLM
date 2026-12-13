@@ -111,6 +111,7 @@ class WebAdapter(PlatformAdapter):
                         self.bot._web_R = red
                         self.bot._web_G = green
                         self.bot._web_B = blue
+                        self.bot.tutor.set_stream_colour((red, green, blue), source="animation")
                         time.sleep(0.3)
                         if time.time() >= end_time:
                             break
@@ -344,6 +345,8 @@ class WebAdapter(PlatformAdapter):
                 planner_observation=getattr(getattr(self.bot, "autonomy", None), "last_observation", None),
                 predicted_rgb=getattr(tutor, "predicted_stream_rgb", None),
                 colour_leak=colour_input() if colour_input else None,
+                sprite_rgb=getattr(tutor, "_ext_col_cache", None),
+                visual_colour_active=bool(sight and sight.colour_shift() is not None),
                 generated_ids=list(ids.copy()) if ids is not None else [],
                 reply_stages=list(stages.copy()) if stages is not None else [],
                 voice=list(voice.copy()) if voice is not None else [],
@@ -365,6 +368,11 @@ class WebAdapter(PlatformAdapter):
                 return jsonify(error="bad json"), 400
 
             with self.state_lock:
+                if any(k in data for k in "RGB"):
+                    rgb = tuple(data.get(k, getattr(self.bot, "_web_" + k, None)) for k in "RGB")
+                    if not all(type(c) is int and 0 <= c <= 255 for c in rgb):
+                        return jsonify(error="RGB channels must be integers from 0 to 255"), 400
+                    self.bot.tutor.set_sprite_colour(rgb)
                 # Map API field names to actual bot attributes.
                 state_map = {
                     "eyes": "_web_eyes",
@@ -611,9 +619,11 @@ class WebAdapter(PlatformAdapter):
         self.bot._web_jumping = False
         self.bot._web_speaking = False
         self.bot._web_speech_text = ""
-        self.bot._web_R = 133
-        self.bot._web_G = 239
-        self.bot._web_B = 238
+        tutor = getattr(self.bot, "tutor", None)
+        rgb = getattr(tutor, "_ext_col_cache", None) or (133, 239, 238)
+        self.bot._web_R, self.bot._web_G, self.bot._web_B = rgb
+        if tutor is not None:
+            tutor.set_sprite_colour(rgb)
         self.bot._web_stretch_left = False
         self.bot._web_stretch_right = False
         self.bot._web_stretch_up = False

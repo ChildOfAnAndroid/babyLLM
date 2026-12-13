@@ -28,6 +28,15 @@ class Sight(SenseLearner):
         self.next_check = 0.
         self.frames = 0
         self.previous = torch.zeros(32)
+        self._colour_change = None
+
+    def colour_shift(self):
+        sample = self._colour_change
+        if sample is None or self.status != "finished":
+            return None
+        change, when = sample
+        remaining = max(0., 1. - (time.monotonic() - when) / 60.)
+        return tuple(.05 * remaining * c for c in change) if remaining else None
 
     def observe(self, camera, model, rgb, body):
         sensory = model.cached_sensory
@@ -44,6 +53,8 @@ class Sight(SenseLearner):
             self.status = "disabled"
         elif time.monotonic() >= self.next_check:
             self.frames = 0
+            self._colour_change = None
+            before = state
             self.status = "declined"
             try:
                 for _ in range(4):
@@ -62,6 +73,13 @@ class Sight(SenseLearner):
                     state = state + gate * (seen - state)
                     self.frames += 1
                     self.status = "finished"
+                if self.frames and self.status == "finished":
+                    # Isolate the learned response to frames from the pre-glimpse
+                    # context. Keep the target colour free of an old lesson graph.
+                    with torch.no_grad():
+                        delta = self.net.out(state).tanh()[:3] - self.net.out(before).tanh()[:3]
+                        if delta.isfinite().all():
+                            self._colour_change = (delta.tolist(), time.monotonic())
             finally:
                 camera.cleanup()
                 self.next_check = time.monotonic() + (15 if self.status == "declined" else 60)

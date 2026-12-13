@@ -10969,6 +10969,8 @@ decode_bpe_whitespace(decoded_generated_text)
         r, g, b, label = parsed
         hex_colour = f"#{r:02x}{g:02x}{b:02x}"
 
+        self.bot.tutor.set_sprite_colour((r, g, b))
+
         # Web avatar colour (if web adapter is active).
         web_status = "offline"
         if hasattr(self.bot, "_web_R"):

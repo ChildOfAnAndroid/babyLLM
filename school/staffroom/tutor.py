@@ -193,13 +193,8 @@ class TUTOR:
         # a fresh independent tensor — no clone needed at the call site.
         self._pixel_buf = torch.zeros(3, device=self.device)
         self._pixel_cpu = torch.zeros(3)
-        # External colour cache — read from babyStateFilePath once per step, not per token.
-        # TODO: this is meant to blend bby's colour with the live website/bot sprite colour
-        #       (currentColour set by Discord/web frontend). Currently the per-token JSON
-        #       write overwrites the file without preserving currentColour, so this cache
-        #       almost always holds the default. Fix: write currentColour back into liveState,
-        #       and re-read only when mtime changes significantly (external process wrote it).
-        self._ext_col_cache = {"R": 128, "G": 128, "B": 128}
+        # The dashboard file is an output. Use live sprite events directly.
+        self._ext_col_cache = None
         self.predicted_stream_rgb = None
         self._stream_colour_input = None
         # Persistent token buffer — reused across steps to avoid per-step MPS alloc.
@@ -984,15 +979,13 @@ class TUTOR:
 
             chunk_loss = None
 
-            # Read external colour once per step (not per token — 269x reduction).
-            # currentColour is set by the web/Discord frontend to blend bby's colour
-            # with the live sprite. We cache it here; getPixelForStep uses self._ext_col_cache.
+            # Accept legacy external inputs, never feed predicted R/G/B back as sprite colour.
             try:
-                with open(babyStateFilePath, "r") as f:
-                    _step_state = json.load(f)
-                if "currentColour" in _step_state:
-                    self._ext_col_cache = _step_state["currentColour"]
-            except (FileNotFoundError, json.JSONDecodeError, IOError):
+                with open(babyStateFilePath) as f:
+                    external = json.load(f).get("currentColour")
+                if isinstance(external, dict):
+                    self.set_sprite_colour(tuple(external.get(k) for k in "RGB"))
+            except (ValueError, OSError, AttributeError):
                 pass
 
             self.rgbPredictionBar = ""
@@ -1823,26 +1816,23 @@ class TUTOR:
 
             return self.predictedTokenIndices, self.logitSeq
 
-    def set_stream_colour(self, rgb):
-        self._stream_colour_input = (rgb, time.monotonic())
+    def set_sprite_colour(self, rgb):
+        if len(rgb) == 3 and all(type(c) is int and 0 <= c <= 255 for c in rgb):
+            self._ext_col_cache = tuple(rgb)
+
+    def set_stream_colour(self, rgb, source="twitch"):
+        self._stream_colour_input = (rgb, time.monotonic(), source)
 
     def stream_colour(self):
         sample = self._stream_colour_input
         if sample is None:
             return None
-        rgb, updated = sample
+        rgb, updated, source = sample
         remaining = max(0.0, 1.0 - (time.monotonic() - updated) / 12.0)
-        return {"rgb": rgb, "strength": .25 * remaining**2} if remaining else None
+        return {"rgb": rgb, "source": source, "strength": .25 * remaining**2} if remaining else None
 
     @whocalled
     def getPixelForStep(self, j, *, chat=False):
-        # External colour is read once per step in trainStep and cached in self._ext_col_cache.
-        # (Was: read babyStateFilePath every token — 269 file reads per step, mostly wasted
-        #  because our own per-token write overwrites the file without preserving currentColour.)
-        babyState = (
-            {"currentColour": self._ext_col_cache} if self._ext_col_cache else {}
-        )
-
         x = (j + 1) / (self.numTokensPerStep + self.trainingStepCounter % 10)
 
         perf = (self.totalTokenPerfectRate + self.tokenPerfectRate) / 200
@@ -1900,20 +1890,9 @@ class TUTOR:
         )
         blue = min(blue, 1.0)
 
-        if babyState:
-            ext_col = babyState.get("currentColour", {"R": 128, "G": 128, "B": 128})
-            # print(f"using bbySprite colours :D ({ext_col})")
-
-            # Scale external RGB [0–255] to [0–1]
-            ext_r = ext_col["R"] / 255.0
-            ext_g = ext_col["G"] / 255.0
-            ext_b = ext_col["B"] / 255.0
-
-            # Blend internal prediction with external colour drift
-            blend_factor = 0.25  # scales 0–1 ideally
-            red = red * (1 - blend_factor) + ext_r * blend_factor
-            green = green * (1 - blend_factor) + ext_g * blend_factor
-            blue = blue * (1 - blend_factor) + ext_b * blend_factor
+        sprite = self._ext_col_cache
+        if sprite is not None:
+            red, green, blue = (.75 * v + .25 * c / 255 for v, c in zip((red, green, blue), sprite))
 
         stream_tint = self.stream_colour()
         if stream_tint is not None:
@@ -1923,14 +1902,12 @@ class TUTOR:
             green += (ext_g / 255.0 - green) * strength
             blue += (ext_b / 255.0 - blue) * strength
 
-        if self.sensory_bus is not None:
-            light_delta = self.sensory_bus.state.get("global_light_delta")
-            if light_delta is not None:
-                light_shift = (float(light_delta) - 0.5) * 2.0
-                brightness = 1.0 + (light_shift * 0.1)
-                red = min(max(red * brightness, 0.0), 1.0)
-                green = min(max(green * brightness, 0.0), 1.0)
-                blue = min(max(blue * brightness, 0.0), 1.0)
+        eye = getattr(self.sensory_bus, "sight", None)
+        if eye is not None:
+            shift = eye.colour_shift()
+            if shift is not None:
+                red, green, blue = (min(1., max(0., v + change))
+                                    for v, change in zip((red, green, blue), shift))
 
         if chat:
             # Follow the lesson pulse without changing its cached colour or target.

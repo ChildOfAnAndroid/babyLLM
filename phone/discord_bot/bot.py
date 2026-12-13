@@ -796,6 +796,10 @@ class BABYBOT_DISCORD(commands.Bot):
         else:
             self.userMemory = defaultdict(get_default_user_memory)
 
+        saved_colour = self.userMemory.get(self.get_bot_identity_key(), {}).get("colour")
+        if isinstance(saved_colour, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", saved_colour):
+            self.tutor.set_sprite_colour(tuple(bytes.fromhex(saved_colour[1:])))
+
         self.opt_in_path = optInUsersPath
         if os.path.exists(self.opt_in_path):
             with open(self.opt_in_path, "r") as f:
@@ -6096,6 +6100,10 @@ class BABYBOT_DISCORD(commands.Bot):
             # consecutive messages become un-attributable during training.
             message_for_buffer = self.formatMessage(author, content)
             can_train = self.can_user_train(author, platform="discord")
+            colour = getattr(getattr(message.author, "colour", None), "value", 0)
+            if (can_train and not is_command and not getattr(message.author, "bot", False)
+                    and isinstance(colour, int) and 0 < colour <= 0xffffff):
+                self.tutor.set_stream_colour(tuple(colour.to_bytes(3, "big")), source="discord")
             if self._buffer_add(
                 message_for_buffer, speaker_hint=author,
                 mirror_to_training=None if can_train else False,
