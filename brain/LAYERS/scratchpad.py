@@ -13,12 +13,31 @@ from config import *
 
 """
 Scratch Pad Working Memory: Ephemeral reasoning space for multi-step thinking
-- 256 slots × 1024-dim buffer for temporary storage
+- 256 slots × 512-dim buffer for temporary storage
 - Learned write/read/erase controllers (what to store, retrieve, forget)
 - Operates on activation patterns (continuous vectors), not tokens
 - Sits before Memory layer to separate ephemeral reasoning from permanent learning
-- Content-addressable: retrieves based on similarity, not position
+- Content-based retrieval with a learned mixture of chronological and addressed writes
 """
+
+
+def temporal_mix(query, pixel):
+    """Use two existing write-query channels for timing and colour sensitivity."""
+    logit = query[..., :1]
+    if pixel is not None:
+        # The current pixel carries the pulse in opposite directions in R and B.
+        # The offset starts the coupling open but lets learning reverse or mute it.
+        rgb = pixel.reshape(-1, 3)[-1]
+        logit = logit + (rgb[0] - rgb[2]) * (query[..., 1:2] + 0.5).tanh()
+    return logit.sigmoid()
+
+
+def write_slots(slots, value, weights, amount, mix):
+    """Interpolate between similarity writes and advancing one token in time."""
+    retained = (1 - amount) * slots
+    addressed = retained + weights.t() * (amount * value)
+    chronological = torch.cat((amount * value, retained[:-1]), dim=0)
+    return torch.lerp(addressed, chronological, mix)
 
 
 class SCRATCHPAD(nn.Module):
@@ -162,7 +181,7 @@ class SCRATCHPAD(nn.Module):
         self.resetScratchpad()
 
     @whocalled
-    def forward(self, _input):
+    def forward(self, _input, pixel=None):
         """
         Process input through scratch pad working memory
 
@@ -212,23 +231,16 @@ class SCRATCHPAD(nn.Module):
             if debugPrints:
                 ʕっʘ‿ʘʔっ(f"write_amount: {write_amount.mean().item():.4f}")
 
-            # Update buffer (blend new content with existing)
-            # write_weights: (batch, 1, num_slots), write_v: (batch, 1, slot_dim)
-            # We'll update buffer in-place using the first batch item for simplicity
-            # CRITICAL: Detach to prevent gradient flow across forward passes!
+            # Keep this write and erase differentiable for the current read.
+            # Only the copy carried into the next call is detached.
+            slots = self.buffer
+            mix = temporal_mix(write_q, pixel)
             if batch_size == 1:
+                slots = write_slots(slots, write_v[0], write_weights[0], write_amount[0], mix[0])
                 with torch.no_grad():
-                    # Keep as tensors to avoid MPS → CPU transfer
-                    weighted_write = (
-                        write_weights[0].t() * write_v[0]
-                    )  # (num_slots, slot_dim)
-                    write_scalar = write_amount[0, 0:1, 0:1]  # Keep as tensor (1, 1)
-                    self.buffer = (
-                        1 - write_scalar
-                    ) * self.buffer + write_scalar * weighted_write
-                    self.slot_usage = (
-                        self.slot_usage + write_weights[0, 0]
-                    )  # Track usage
+                    usage = (1 - mix[0, 0]) * write_weights[0, 0]
+                    usage[:1] += mix[0, 0]
+                    self.slot_usage = self.slot_usage + usage
 
             # === ERASE: Forget irrelevant content ===
             erase_q = self.erase_query(current)  # What should we forget?
@@ -236,7 +248,7 @@ class SCRATCHPAD(nn.Module):
 
             # Content-based erasure
             erase_similarities = torch.matmul(
-                erase_q, self.buffer.t()
+                erase_q, slots.t()
             )  # (batch, 1, num_slots)
             erase_weights = torch.softmax(
                 erase_similarities / self.read_temperature.abs(), dim=-1
@@ -246,16 +258,9 @@ class SCRATCHPAD(nn.Module):
             if debugPrints:
                 ʕっʘ‿ʘʔっ(f"erase_amount: {erase_amount.mean().item():.4f}")
 
-            # Decay buffer content (weighted erasure)
-            # CRITICAL: Detach to prevent gradient flow across forward passes!
             if batch_size == 1:
-                with torch.no_grad():
-                    # Keep as tensors to avoid MPS → CPU transfer
-                    erase_scalar = erase_amount[0, 0:1, 0:1]  # Keep as tensor (1, 1)
-                    decay = 1 - (
-                        erase_scalar * erase_weights[0, 0, :].unsqueeze(1)
-                    )  # (num_slots, 1)
-                    self.buffer = self.buffer * decay
+                slots = slots * (1 - erase_amount[0] * erase_weights[0].t())
+                self.buffer = slots.detach()
 
             # === READ: Retrieve relevant content ===
             read_q = self.read_query(current)  # What are we looking for?
@@ -263,14 +268,14 @@ class SCRATCHPAD(nn.Module):
 
             # Content-based retrieval
             read_similarities = torch.matmul(
-                read_q, self.buffer.t()
+                read_q, slots.t()
             )  # (batch, 1, num_slots)
             read_weights = torch.softmax(
                 read_similarities / self.read_temperature.abs(), dim=-1
             )  # (batch, 1, num_slots)
 
             # Retrieve content (weighted sum of buffer slots)
-            retrieved = torch.matmul(read_weights, self.buffer)  # (batch, 1, slot_dim)
+            retrieved = torch.matmul(read_weights, slots)  # (batch, 1, slot_dim)
             gated_retrieval = retrieved * read_g
 
             if debugPrints:
@@ -311,6 +316,8 @@ class SCRATCHPAD(nn.Module):
                     self.stats["SCRATCH_read_amount"] = (
                         read_g.mean().item()
                     )  # Read has no separate strength param
+                    self.stats["SCRATCH_temporal_mix"] = mix.mean().item()
+                    self.stats["SCRATCH_slot_spread"] = (slots[0] - slots[-1]).norm().item()
                     # Buffer stats
                     self.stats["SCRATCH_buffer_norm"] = self.buffer.norm().item()
                     self.stats["SCRATCH_retrieved_norm"] = retrieved.norm().item()

@@ -52,19 +52,15 @@ if hasattr(torch, "set_default_device") and modelDevice.type != "mps":
 # Continuity Camera / iPhone, while this machine repeatedly confirms
 # index 0 as the working local camera.
 vision_device_index = 0
-vision_probe_indices = [0]
 vision_skip_indices = []
 vision_backend = None  # e.g. "avfoundation" on macOS
 vision_downsample = 32
-vision_step_interval = 2
 
 # === Audio Inputs ===
-# Set audio_device_index to force a specific input (None = default input device).
-audio_device_index = 2
-audio_sample_rate = 44100
-audio_frames_per_buffer = 1024
-audio_rms_scale = 10000.0
-audio_step_interval = 2
+# Exact input name only. None disables listening.
+audio_device_name = "MacBook Pro Microphone"
+audio_sample_rate = 48000
+audio_frames_per_buffer = 4800
 temp_step_interval = 10
 
 
@@ -210,7 +206,7 @@ learningRate = 0.0005  # // 0.00065 // 0.00005 // 0.0s001 //
 learningRateGOAL = 0.0005
 temperatureGOAL = 1.0
 temperatureSoftClampStrength = 0.04  # was effectively 0.4 in loss; 5x weaker so temp can drift without getting pinned
-optimizerName = "Sophia"  # //"Adan" # // "Adam" //~decoupled weights adam, helps avoid erasing learning by overfitting etc. // "Adam" //~good for initial fast training, likely to do overfitting stuff
+optimizerName = "BoundedRMS"
 # activationFunction = gelu   # // leakyRelu // relu // relu6 // gelu //
 
 # gradientClipMaxNorm = 1.0

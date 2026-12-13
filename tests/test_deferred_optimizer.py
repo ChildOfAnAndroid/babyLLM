@@ -44,3 +44,20 @@ def test_optimizer_load_modes_are_mutually_exclusive() -> None:
             async_optimizer=True,
             defer_optimizer=True,
         )
+
+
+def test_bad_memory_does_not_clear_or_partially_overwrite_live_buffers():
+    import torch
+    def memory():
+        return SimpleNamespace(shortTermMemory=torch.ones(2), longTermMemory=torch.ones(2))
+    holder = SimpleNamespace(memory=memory(), memory2=memory())
+    saved = {f"memory{i}_{kind}": torch.full((2,), 3.) for i in (1, 2) for kind in ("short", "long")}
+    saved["memory2_long"][0] = float("nan")
+    with pytest.raises(ValueError, match="memory2_long"):
+        BABYLLM._restore_memory_buffers(holder, saved)
+    for bank in (holder.memory, holder.memory2):
+        for data in vars(bank).values():
+            assert data.tolist() == [1., 1.]
+    saved["memory2_long"][0] = 4.
+    BABYLLM._restore_memory_buffers(holder, saved)
+    assert holder.memory2.longTermMemory.tolist() == [4., 3.]

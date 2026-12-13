@@ -613,6 +613,8 @@ def wakeup(
                         return await serve_unified_bot(bot, SECRETdiscordTokenSECRET, shutdown, save_checkpoint)
                     finally:
                         tunnel_stop.set()
+                        if tutor.sensory_bus is not None:
+                            tutor.sensory_bus.cleanup()
                         if tunnel_task is not None:
                             await tunnel_task
                         print("[SHUTDOWN] Unified bot stopped")

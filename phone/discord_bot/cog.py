@@ -28,6 +28,8 @@ import torch
 from discord.ext import commands
 
 from config import *
+from utils.unk_observer import record as record_unknowns
+from brain.LAYERS.byte_input import aligned, pack
 from phone.command_utils import get_status_line, get_thought_line, strip_ansi
 from secret import *
 from textCleaningTool import *
@@ -991,7 +993,7 @@ class babyBot_DISCORD_COG(commands.Cog, name="BBYCOG"):
         start_time = time.time()
         # Tokenize and crop prompt to MAXwindow
         tokenizer = self.bot.librarian.tokenizer
-        promptTokenIDs = tokenizer.encode(prompt_text)
+        promptTokenIDs, prompt_bytes = aligned(tokenizer, prompt_text)
         MAXwindow = getattr(
             self.bot, "MAXwindow", getattr(self.bot, "chatWindowMAX", 512)
         )
@@ -1002,6 +1004,9 @@ class babyBot_DISCORD_COG(commands.Cog, name="BBYCOG"):
             f"Prompt text length: {len(prompt_text)}, {len(promptTokenIDs)} tokens, generating {numTokensToGen} tokens",
         )
         genSeqIDs = list(promptTokenIDs)
+        source = pack(prompt_bytes[-len(promptTokenIDs):], modelDevice)
+        if source is not None:
+            source = torch.nn.functional.pad(source, (0, 0, 0, numTokensToGen), value=-1)
         responseSeqId = []
 
         # Real EOS via token reuse: map EOS to an existing rarely-used token's ID.
@@ -1059,6 +1064,9 @@ class babyBot_DISCORD_COG(commands.Cog, name="BBYCOG"):
                     f"Model loaded, window size: {self.bot.numTokensPerStep}",
                 )
                 strip_trailing_tag = False
+                # Continue from the last lesson position, including before the first lesson.
+                tutor = self.bot.tutor
+                phase = len(tutor.tokenLevelCorrect) if not skipPixels else 0
                 for i in range(numTokensToGen):
                     try:
                         inputSegIDs = genSeqIDs[-self.bot.numTokensPerStep :]
@@ -1067,6 +1075,11 @@ class babyBot_DISCORD_COG(commands.Cog, name="BBYCOG"):
                         )
                         logits, nextTokenIDTensor = self.bot.babyLLM.forward_and_sample(
                             inputTensor,
+                            _rawBytes=(source[len(genSeqIDs)-len(inputSegIDs):len(genSeqIDs)]
+                                       if source is not None else None),
+                            _pixel=None if skipPixels else tutor.getPixelForStep(
+                                (phase + i) % tutor.numTokensPerStep, chat=True
+                            ),
                             _training=False,
                             _totAvgAbsDelta=self.bot.tutor.totalAvgAbsDelta,
                         )
@@ -1208,6 +1221,7 @@ decode_bpe_whitespace(decoded_generated_text)
                         f"[EOS][GEN] stopped on {eos_hits_before_min} early <EOS> token(s) before min-stop threshold"
                     )
 
+            record_unknowns(tutor, "chat", responseSeqId, decoded_generated_text, promptTokenIDs)
             babyllm_text = raw_generated_text.lower()
             if "strip_trailing_tag" in locals() and strip_trailing_tag and babyllm_text:
                 try:
@@ -1299,11 +1313,13 @@ decode_bpe_whitespace(decoded_generated_text)
 
                 def _owned_generation():
                     was_training = model.training
+                    lesson_pixel = getattr(model, "pixel", None)
                     try:
                         if sample_trace is None:
                             return self._generate_response_blocking(prompt_text, numTokensToGen)
                         return self._generate_response_blocking(prompt_text, numTokensToGen, sample_trace)
                     finally:
+                        model.pixel = lesson_pixel
                         model.train(was_training)
 
                 result = await loop.run_in_executor(

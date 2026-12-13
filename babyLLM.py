@@ -17,11 +17,13 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from brain.LAYERS.byte_input import ordered_bytes
+from brain.LAYERS.windows import window_gradient_norms
 import torch.optim as optim
 from adan_pytorch import Adan
 
 # This might need some fixing when pulling the package!
-from sophia.sophia import SophiaG
+from brain.optimizer import BoundedRMS
 
 from brain.LAYERS.attention import GATED_MHA
 from brain.LAYERS.embed import EMBED
@@ -356,8 +358,6 @@ class BABYLLM(nn.Module):
         self.memoryLength = log_param_to_length(self.logMemoryLength)
         self.memory2Length = log_param_to_length(self.logMemory2Length)
 
-        self.embed.pixelEmbed.requires_grad_(False)
-
         self.sensory_dim = 9
         self.sensory_pred_dim = self.sensory_dim + 1
         self.sensory_scale = nn.Parameter(
@@ -382,6 +382,10 @@ class BABYLLM(nn.Module):
         )
         self.sensory_gate_used = 0.0
         self.cached_sensory = None
+        self.cached_music = None
+        self.cached_sight = None
+        self.sense_history = None
+        self.window_gradients = {}
         self.cached_device_temp_c = None
         self.latest_sensory_vector = None
         self.latest_device_temp_c = None
@@ -485,12 +489,11 @@ class BABYLLM(nn.Module):
                 eps=1e-6,
                 weight_decay=0.05,
             )
-        elif optimizerName == "Sophia":
-            self.optimizer = SophiaG(
+        elif optimizerName in ("BoundedRMS", "Sophia"):
+            self.optimizer = BoundedRMS(
                 self.parameters(),
-                lr=learningRate,  # start slightly lower LR than AdamW, Sophia can be aggressive
+                lr=learningRate,
                 betas=(0.965, 0.99),
-                rho=0.04,
                 weight_decay=0.05,
             )
         else:
@@ -856,6 +859,39 @@ class BABYLLM(nn.Module):
             # A diagnostic must NEVER get to break training.
             print(f"[BABY EXCITEMENT microscope failed safely: {exc!r}]")
 
+    def remember_senses(self):
+        # Store only detached summaries of finished lessons. Silence between
+        # observations must not turn one cached clip into repeated hearings.
+        sound, sight = self.cached_music, self.cached_sight
+        if not enableTangling or (sound is None and sight is None):
+            return
+        ref = sound if sound is not None else sight
+        sample = torch.cat((
+            sound.detach() if sound is not None and sound.requires_grad else ref.new_zeros(9),
+            sight.detach() if sight is not None else ref.new_zeros(13),
+        )).unsqueeze(0)
+        old = self.sense_history
+        self.sense_history = sample if old is None else torch.cat((old[-31:], sample))
+
+    def _embed_senses(self, adjusted):
+        # Keep all checkpoint shapes and existing sensory targets unchanged.
+        # Give each acoustic feature a distinct, bounded +/- pair in the
+        # hidden layer. The existing output projection learns their effects.
+        music = getattr(self, "cached_music", None)
+        sight = getattr(self, "cached_sight", None)
+        if music is None and sight is None:
+            return self.sensoryEmbed(adjusted)
+        hidden = self.sensoryEmbed[1](self.sensoryEmbed[0](adjusted))
+        cue = torch.zeros_like(hidden)
+        history = getattr(self, "sense_history", None)
+        past = (self.tangling.sensory_history(history)
+                if enableTangling and history is not None and len(history) >= 2 else None)
+        for offset, signal in ((0, music), (18, sight), (44, past)):
+            if signal is not None:
+                pairs = torch.cat((signal, -signal)).to(hidden)
+                cue = cue + torch.nn.functional.pad(pairs, (offset, hidden.size(-1) - offset - pairs.numel()))
+        return self.sensoryEmbed[2](hidden + 0.1 * cue)
+
     def _sensory_nudge(self, vector, index: int, max_pct: float = 0.02) -> float:
         try:
             if vector is None:
@@ -877,17 +913,27 @@ class BABYLLM(nn.Module):
         except Exception:
             return 1.0
 
-    def _encode_char_tokens(self, token_indices):
+    def _encode_char_tokens(self, token_indices, raw=None):
         padded_bytes = F.embedding(token_indices, self.char_lookup_data)
         byte_mask = F.embedding(token_indices, self.char_mask_data)
         embedded_chars = self.char_embed(padded_bytes) * byte_mask.unsqueeze(-1)
         char_vectors = embedded_chars.sum(dim=1) / byte_mask.sum(
             dim=1, keepdim=True
         ).clamp(min=1.0)
+        if raw is not None:
+            source = ordered_bytes(self.char_embed, raw)
+            if source.requires_grad and not getattr(self, "byte_gradient_seen", False):
+                def observe(grad):
+                    if not getattr(self, "byte_gradient_seen", False):
+                        self.byte_gradient_seen = bool(grad.detach().abs().max().item() > 0)
+                source.register_hook(observe)
+            # Keep the established representation dominant and reuse its
+            # learned byte table, projector, and token/character blend.
+            char_vectors = char_vectors + 0.1 * source
         return self.char_projector(char_vectors)
 
     def _ar_neuron_modulation(
-        self, rolling_seq, char_embed, pos_embed, char_scale, sensory
+        self, rolling_seq, char_embed, pos_embed, char_scale, sensory, rolling_bytes=None
     ):
         self._ar_braid_last = None
         self._ar_raw_last = None
@@ -902,7 +948,7 @@ class BABYLLM(nn.Module):
             ).flatten().clone()
             if rolling_ids.numel() == 0:
                 return 0.0
-            rolling_char = self._encode_char_tokens(rolling_ids)
+            rolling_char = self._encode_char_tokens(rolling_ids, rolling_bytes)
             if char_scale != 1.0:
                 rolling_char = rolling_char * char_scale
 
@@ -936,6 +982,7 @@ class BABYLLM(nn.Module):
         _pixel=None,
         _use_lock: bool = True,
         _arInputSeq=None,
+        _rawBytes=None, _arBytes=None,
     ):
         if (
             _use_lock
@@ -948,6 +995,7 @@ class BABYLLM(nn.Module):
                 _pixel=_pixel,
                 _use_lock=True,
                 _arInputSeq=_arInputSeq,
+                _rawBytes=_rawBytes, _arBytes=_arBytes,
             )
         with (
             self.counsellor.infodump("forward") as ʕっʘ‿ʘʔっ
@@ -983,7 +1031,7 @@ class BABYLLM(nn.Module):
                     sensory_adjusted = (
                         sensory_vector * sensory_scale_used
                     ) + sensory_bias_used
-                    sensory_embed = self.sensoryEmbed(sensory_adjusted)
+                    sensory_embed = self._embed_senses(sensory_adjusted)
                     sensory_embed = self.sensoryEmbed_norm(
                         sensory_embed
                     )  # Normalize before gating (matches SCRATCHPAD)
@@ -1029,7 +1077,7 @@ class BABYLLM(nn.Module):
                 if debugPrints:
                     ʕっʘ‿ʘʔっ("B0.5: charEmbeds (Super-Fast)")
 
-                charEmbed = self._encode_char_tokens(_inputSeq)
+                charEmbed = self._encode_char_tokens(_inputSeq, _rawBytes)
 
                 char_scale = self._sensory_nudge(sensory_source, 7)
                 if char_scale != 1.0:
@@ -1126,7 +1174,7 @@ class BABYLLM(nn.Module):
                 if True:
                     interneuron_output = self.interneuronNetwork.forward(inputEmbeds)
                     ar_modulation = self._ar_neuron_modulation(
-                        _arInputSeq, charEmbed, posEmbed, char_scale, sensory_source
+                        _arInputSeq, charEmbed, posEmbed, char_scale, sensory_source, _arBytes
                     )
                     if enableTangling:
                         interneuron_output = self.tangling.mix_chronology(
@@ -1143,7 +1191,7 @@ class BABYLLM(nn.Module):
                         )
 
                     # SCRATCH PAD: Working memory before permanent storage
-                    INNOutput = INNOutput + self.scratchpad(INNOutput)
+                    INNOutput = INNOutput + self.scratchpad(INNOutput, pixel=None if skipPixels else _pixel)
 
                     debug_print(
                         f"Debug BABYLLM.forward: interneuronNetworkOutput length: {len(INNOutput)}"
@@ -1183,17 +1231,7 @@ class BABYLLM(nn.Module):
                 if debugPrints:
                     ʕっʘ‿ʘʔっ("B4: applyRepetitionPenalty to logits")
                 if not torch.isfinite(self.logRepetitionWindow):
-                    print("logRepetitionWindow has gone non-finite. Resetting.")
-                    self.logRepetitionWindow.data = torch.tensor(
-                        math.log(repetitionWindowGOAL), device=self.device
-                    )
-                if self.logRepetitionWindow > math.log(windowMAXSTART):
-                    print(
-                        "logRepetitionWindow is higher than windowMAXSTART. Resetting."
-                    )
-                    self.logRepetitionWindow.data = torch.tensor(
-                        math.log(repetitionWindowGOAL), device=self.device
-                    )
+                    raise FloatingPointError("Non-finite repetition window; refusing to reset it")
                 penalisedLogits = self.applyRepetitionPenalty(
                     logitsBeforePenalty, _inputSeq
                 )
@@ -2123,7 +2161,24 @@ class BABYLLM(nn.Module):
                     group: [(p, p.detach().to(device="cpu", copy=True)) for p in parameters]
                     for group, parameters in report_parameters.items()
                 }
+            inn = self.interneuronNetwork
+            tracked = {"short": inn.logWindowSizes_short, "tangling": self.tangling.logWindowSizes,
+                       "fraction": self.tangling.windowFractionality}
+            before = {k: p.detach().clone() for k, p in tracked.items()}
             self.optimizer.step()
+            changes = [p.detach() - before[k] for k, p in tracked.items()]
+            deltas = torch.cat(changes).cpu().split([x.numel() for x in changes])
+            self.window_changes = {k: v.tolist() for k, v in zip(tracked, deltas)}
+            # One small diagnostic per completed optimiser step, never per token.
+            watched = {"timing": self.scratchpad.write_query.bias,
+                       "pixel": self.embed.pixelEmbed.weight,
+                       "write": self.scratchpad.write_strength,
+                       "erase": self.scratchpad.erase_strength,
+                       "long": self.interneuronNetwork.logWindowSizes,
+                       "short": self.interneuronNetwork.logWindowSizes_short,
+                       "tangling": self.tangling.logWindowSizes,
+                       "tangling_fraction": self.tangling.windowFractionality}
+            self.window_gradients = window_gradient_norms(watched)
             if self._stream_pending is not None:
                 target, auxiliary_loss = self._stream_pending
                 self.stream_feedback.watermarks[target.source] = target.at_ms
@@ -2156,33 +2211,6 @@ class BABYLLM(nn.Module):
 
             # CRITICAL: Clamp sensory/temperature parameters to prevent explosion
             with torch.no_grad():
-                # Emergency reset if parameters have exploded beyond recovery
-                if self.sensory_scale.abs().max() > 100.0:
-                    print(
-                        f"⚠️ EMERGENCY: sensory_scale exploded to {self.sensory_scale.abs().max():.0f}, resetting!"
-                    )
-                    self.sensory_scale.fill_(1e-5)
-                if self.sensory_bias.abs().max() > 100.0:
-                    print(
-                        f"⚠️ EMERGENCY: sensory_bias exploded to {self.sensory_bias.abs().max():.0f}, resetting!"
-                    )
-                    self.sensory_bias.zero_()
-                if self.temperature_scale.abs() > 100.0:
-                    print(
-                        f"⚠️ EMERGENCY: temperature_scale exploded to {self.temperature_scale.abs():.0f}, resetting!"
-                    )
-                    self.temperature_scale.fill_(1e-5)
-                if self.temperature_bias.abs() > 100.0:
-                    print(
-                        f"⚠️ EMERGENCY: temperature_bias exploded to {self.temperature_bias.abs():.0f}, resetting!"
-                    )
-                    self.temperature_bias.zero_()
-                if self.temperature_vector.abs().max() > 100.0:
-                    print(
-                        f"⚠️ EMERGENCY: temperature_vector exploded to {self.temperature_vector.abs().max():.0f}, resetting!"
-                    )
-                    self.temperature_vector.fill_(1e-5)
-
                 # Normal clamping for ongoing training
                 self.sensory_scale.clamp_(-10.0, 10.0)
                 self.sensory_bias.clamp_(-10.0, 10.0)
@@ -2201,7 +2229,7 @@ class BABYLLM(nn.Module):
 
             if debugPrints:
                 ʕっʘ‿ʘʔっ("torch.exp(self.logRepetionWindow)")
-            repWindow = torch.exp(self.logRepetitionWindow)
+            repWindow = torch.exp(self.logRepetitionWindow.clamp_max(math.log(windowMAXSTART)))
             if debugPrints:
                 ʕっʘ‿ʘʔっ("set self.repetitionWindow")
             self.repetitionWindow = repWindow / (
@@ -2424,7 +2452,7 @@ class BABYLLM(nn.Module):
 
                 eff_rep_window = getattr(self, "_cached_eff_rep_window", None)
                 if _training or eff_rep_window is None:
-                    repWindow = float(torch.exp(self.logRepetitionWindow).item())
+                    repWindow = float(torch.exp(self.logRepetitionWindow.clamp_max(math.log(windowMAXSTART))).item())
                     eff_rep_window = int(
                         repWindow / (1 + repWindow / self.numTokensPerStep)
                     )
@@ -2447,6 +2475,7 @@ class BABYLLM(nn.Module):
         _totAvgAbsDelta=0.0,
         _arInputSeq=None,
         _use_lock=True,
+        _rawBytes=None, _arBytes=None,
     ):
         """Run ``forward`` and ``getResponseFromLogits`` while holding the model lock once."""
 
@@ -2462,6 +2491,7 @@ class BABYLLM(nn.Module):
                 _training=_training,
                 _totAvgAbsDelta=_totAvgAbsDelta,
                 _arInputSeq=_arInputSeq,
+                _rawBytes=_rawBytes, _arBytes=_arBytes,
                 _use_lock=True,
             )
 
@@ -2472,7 +2502,11 @@ class BABYLLM(nn.Module):
                 _pixel=_pixel,
                 _use_lock=False,
                 _arInputSeq=_arInputSeq,
+                _rawBytes=_rawBytes, _arBytes=_arBytes,
             )
+            if _rawBytes is not None or _arBytes is not None:
+                key = "byte_lesson_steps" if _training else "byte_chat_steps"
+                setattr(self, key, getattr(self, key, 0) + 1)
             response = self.getResponseFromLogits(
                 logits,
                 _training=_training,
@@ -2894,7 +2928,7 @@ class BABYLLM(nn.Module):
                         sensory_adjusted = (
                             sensory_vector * sensory_scale_used
                         ) + sensory_bias_used
-                        sensory_embed = self.sensoryEmbed(sensory_adjusted)
+                        sensory_embed = self._embed_senses(sensory_adjusted)
                         sensory_embed = self.sensoryEmbed_norm(sensory_embed)
                         sensory_embed = torch.tanh(sensory_embed) * 10.0
                         gate = torch.sigmoid(self.sensory_gate)
@@ -2991,7 +3025,7 @@ class BABYLLM(nn.Module):
                         tangle_neuron = None
                         inn_after_tangle = inn_after_attention2
 
-                    scratch_add = self.scratchpad(inn_after_tangle)
+                    scratch_add = self.scratchpad(inn_after_tangle, pixel=None if skipPixels else _pixel)
                     inn_after_scratch = inn_after_tangle + scratch_add
 
                     if skipMemory:
@@ -3513,16 +3547,12 @@ class BABYLLM(nn.Module):
                 recentTokens = recentTokens.reshape(-1)
 
             if debugPrints:
-                ʕっʘ‿ʘʔっ("repWindow = torch.exp(self.logRepetitionWindow)")
-            repWindow = torch.exp(self.logRepetitionWindow)
+                ʕっʘ‿ʘʔっ("repWindow = torch.exp(self.logRepetitionWindow.clamp_max(math.log(windowMAXSTART)))")
+            repWindow = torch.exp(self.logRepetitionWindow.clamp_max(math.log(windowMAXSTART)))
             repWindow = repWindow / (1 + repWindow / self.numTokensPerStep)
             if debugPrints:
                 ʕっʘ‿ʘʔっ("penalty = self.repetitionPenalty")
-            penalty = self.repetitionPenalty
-            if penalty < 0.0:
-                new_value = repetitionPenaltyGOAL
-                self.repetitionPenalty.data.copy_(new_value)
-                penalty = self.repetitionPenalty
+            penalty = self.repetitionPenalty.clamp_min(0.0)
 
             if isinstance(recentTokens, list):
                 if debugPrints:
@@ -3708,133 +3738,71 @@ class BABYLLM(nn.Module):
                 defer_optimizer=defer_optimizer,
             )
         with self.counsellor.infodump("loadModel") as ʕっʘ‿ʘʔっ:
-            try:
-                if debugPrints:
-                    ʕっʘ‿ʘʔっ("update logarithmic parameters")
-                repWindow = torch.exp(self.logRepetitionWindow)
-                self.repetitionWindow = repWindow / (
-                    1 + repWindow / self.numTokensPerStep
-                )  # asymptotes near windowMAX
-                self.temperature = torch.exp(
-                    self.logTemp
-                )  # TORCH.exp keeps gradient path!
-                self.interneuronNetwork.temperature = self.temperature
-                print(f"loading model from path: {filePath}")
-                state_dict = torch.load(filePath, map_location=self.device)
-                repair_versions = dict(getattr(state_dict, "_metadata", {}).get("", {}).get(
-                    "tangle_repair_versions", {}
-                ))
-                state_dict = self._upgrade_sensory_state_dict(state_dict)
-                expected_stream = {
-                    f"stream_feedback.{name}": tensor
-                    for name, tensor in self.stream_feedback.state_dict().items()
-                }
-                expected_trust = {
-                    f"self_voice_trust.{name}": tensor
-                    for name, tensor in self.self_voice_trust.state_dict().items()
-                }
-                existing_stream = expected_stream.keys() & state_dict.keys()
-                if existing_stream and existing_stream != expected_stream.keys():
-                    raise RuntimeError("Incomplete stream feedback state in model checkpoint")
-                if not existing_stream:
-                    state_dict.update(expected_stream)
-
-                existing_trust = expected_trust.keys() & state_dict.keys()
-                if existing_trust and existing_trust != expected_trust.keys():
-                    raise RuntimeError("Incomplete self voice trust state in model checkpoint")
-                if not existing_trust:
-                    state_dict.update(expected_trust)
-                self.load_state_dict(state_dict, strict=saveStrict)
-                repaired = self.tangling.repair_collapsed_projections()
-                for stage in repaired:
-                    repair_versions[stage] = repair_versions.get(stage, 0) + 1
-                self._tangle_repair_versions = repair_versions
-                if repaired:
-                    print(
-                        "[MINI TANGLING] Restored independent channels in "
-                        + ", ".join(sorted(repaired))
-                    )
-                # Load optimizer separately. Long-lived inference modes may keep
-                # the large checkpoint off-device until training actually starts.
-                self._deferred_optimizer_path = None
-                self._optimizer_load_error = None
-                if hasattr(self, "optimizer"):
-                    optimPath = filePath + ".optim"
-                    if os.path.exists(optimPath):
-                        if defer_optimizer:
-                            self._deferred_optimizer_path = optimPath
-                            print(
-                                f"[DEFERRED OPTIM] preserving {optimPath} on disk "
-                                "until the first training step"
-                            )
-                        elif async_optimizer:
-                            self._start_async_optimizer_load(optimPath)
-                        else:
-                            self._load_optimizer_state(optimPath)
-                print(f"model loaded from {filePath}!")
-                self.to(self.device)
-                print(f"device set to {self.device}!")
-                # self.resetMemory(context="inference", _memoryLength = self.memoryLength)
-                # (existing model and optimizer loading)
-                buffers_path = filePath + ".membuff"
-                if os.path.exists(buffers_path):
-                    try:
-                        memory_buffers_state = torch.load(
-                            buffers_path, map_location=self.device
-                        )  # Load to current device
-                        # Guard: if any buffer is NaN/Inf, refuse to load and zero everything.
-                        nan_bufs = [
-                            k
-                            for k, v in memory_buffers_state.items()
-                            if isinstance(v, torch.Tensor)
-                            and not torch.isfinite(v).all()
-                        ]
-                        if nan_bufs:
-                            print(
-                                f"⚠️ [MEMBUFF] NaN/Inf detected in {nan_bufs} — refusing to load corrupted memory buffers, initializing to zeros."
-                            )
-                            self.memory.shortTermMemory.zero_()
-                            self.memory.longTermMemory.zero_()
-                            self.memory2.shortTermMemory.zero_()
-                            self.memory2.longTermMemory.zero_()
-                        else:
-                            self.memory.shortTermMemory.data.copy_(
-                                memory_buffers_state["memory1_short"]
-                            )
-                            self.memory.longTermMemory.data.copy_(
-                                memory_buffers_state["memory1_long"]
-                            )
-                            self.memory2.shortTermMemory.data.copy_(
-                                memory_buffers_state["memory2_short"]
-                            )
-                            self.memory2.longTermMemory.data.copy_(
-                                memory_buffers_state["memory2_long"]
-                            )
-                            print(f"Memory buffers restored from {buffers_path}")
-                    except Exception as e:
+            print(f"loading model from path: {filePath}")
+            state_dict = torch.load(filePath, map_location=self.device)
+            repair_versions = dict(getattr(state_dict, "_metadata", {}).get("", {}).get(
+                "tangle_repair_versions", {}
+            ))
+            # A partial restore would silently retain new random parameters.
+            self.load_state_dict(state_dict, strict=True)
+            if debugPrints:
+                ʕっʘ‿ʘʔっ("update logarithmic parameters")
+            repWindow = torch.exp(self.logRepetitionWindow.clamp_max(math.log(windowMAXSTART)))
+            self.repetitionWindow = repWindow / (
+                1 + repWindow / self.numTokensPerStep
+            )  # asymptotes near windowMAX
+            self.temperature = torch.exp(
+                self.logTemp
+            )  # TORCH.exp keeps gradient path!
+            self.interneuronNetwork.temperature = self.temperature
+            self._tangle_repair_versions = repair_versions
+            collapsed = self.tangling.collapsed_projection_stages()
+            if collapsed:
+                print("[MINI TANGLING] Low channel diversity, weights preserved:",
+                      ", ".join(sorted(collapsed)))
+            # Load optimizer separately. Long-lived inference modes may keep
+            # the large checkpoint off-device until training actually starts.
+            self._deferred_optimizer_path = None
+            self._optimizer_load_error = None
+            if hasattr(self, "optimizer"):
+                optimPath = filePath + ".optim"
+                if defer_optimizer and not os.path.isfile(optimPath):
+                    raise FileNotFoundError(optimPath)
+                if os.path.exists(optimPath):
+                    if defer_optimizer:
+                        self._deferred_optimizer_path = optimPath
                         print(
-                            f"Failed to load memory buffers: {e}. Initializing to zeros."
+                            f"[DEFERRED OPTIM] preserving {optimPath} on disk "
+                            "until the first training step"
                         )
-                        # Ensure they are zeroed if loading fails
-                        self.memory.shortTermMemory.zero_()
-                        self.memory.longTermMemory.zero_()
-                        self.memory2.shortTermMemory.zero_()
-                        self.memory2.longTermMemory.zero_()
-                else:
-                    print(
-                        f"No memory buffer file found at {buffers_path}. Initializing to zeros."
-                    )
-                    # Ensure they are zeroed if file not found
-                    self.memory.shortTermMemory.zero_()
-                    self.memory.longTermMemory.zero_()
-                    self.memory2.shortTermMemory.zero_()
-                    self.memory2.longTermMemory.zero_()
-                self.memory.to(self.device)
-                self.memory2.to(self.device)
-                print(f"memory device set to {self.device}!")
+                    elif async_optimizer:
+                        self._start_async_optimizer_load(optimPath)
+                    else:
+                        self._load_optimizer_state(optimPath)
+            print(f"model loaded from {filePath}!")
+            self.to(self.device)
+            print(f"device set to {self.device}!")
+            buffers_path = filePath + ".membuff"
+            memory_buffers_state = torch.load(buffers_path, map_location=self.device)
+            self._restore_memory_buffers(memory_buffers_state)
+            self.memory.to(self.device)
+            self.memory2.to(self.device)
+            print(f"memory device set to {self.device}!")
 
-            except FileNotFoundError:
-                print("no saved model found")
+    @torch.no_grad()
+    def _restore_memory_buffers(self, saved):
+        targets = {
+            "memory1_short": self.memory.shortTermMemory,
+            "memory1_long": self.memory.longTermMemory,
+            "memory2_short": self.memory2.shortTermMemory,
+            "memory2_long": self.memory2.longTermMemory,
+        }
+        for key, target in targets.items():
+            source = saved[key]
+            if source.shape != target.shape or not torch.isfinite(source).all():
+                raise ValueError(f"Invalid {key}; refusing to reset memory")
+        for key, target in targets.items():
+            target.copy_(saved[key])
 
     def _load_optimizer_state(self, optimPath, _loaded_optim_state=None):
         """Synchronous optimizer load. Re-uploads tensors to self.device because
@@ -3984,21 +3952,10 @@ class BABYLLM(nn.Module):
 
             # A weight-only save can leave the optimizer from before a repair.
             saved_repairs = loaded_optim_state.get("tangle_repair_versions", {})
-            reset_stages = [
-                stage
-                for stage, version in getattr(self, "_tangle_repair_versions", {}).items()
-                if saved_repairs.get(stage) != version
-            ]
+            for stage, version in getattr(self, "_tangle_repair_versions", {}).items():
+                if saved_repairs.get(stage) != version:
+                    raise RuntimeError(f"Mismatched {stage} checkpoint and optimizer versions")
             self.optimizer.load_state_dict(loaded_optim_state)
-            for stage in reset_stages:
-                for suffix in ("proj_down.weight", "proj_up.weight", "norm.bias"):
-                    parameter = self.tangling.get_parameter(f"{stage}_{suffix}")
-                    self.optimizer.state.pop(parameter, None)
-            if reset_stages:
-                print(
-                    "[MINI TANGLING] Reset stale optimizer moments for "
-                    + ", ".join(sorted(reset_stages))
-                )
             for state in self.optimizer.state.values():
                 for k, v in state.items():
                     if isinstance(v, torch.Tensor):
@@ -4124,47 +4081,6 @@ class BABYLLM(nn.Module):
                 "to protect learned state."
             ) from self._optimizer_load_error
         return ready
-
-    def _upgrade_sensory_state_dict(self, state_dict):
-        """Expand sensory tensors when older checkpoints have smaller dims."""
-
-        target_dim = int(self.sensory_dim)
-        target_pred_dim = int(self.sensory_pred_dim)
-
-        def _expand_1d(name, target_len, fill_value):
-            tensor = state_dict.get(name)
-            if tensor is None or tensor.dim() != 1 or tensor.numel() == target_len:
-                return
-            new_tensor = tensor.new_full((target_len,), fill_value)
-            copy_len = min(tensor.numel(), target_len)
-            new_tensor[:copy_len] = tensor[:copy_len]
-            state_dict[name] = new_tensor
-
-        def _expand_2d_cols(name, target_cols, fill_value):
-            tensor = state_dict.get(name)
-            if tensor is None or tensor.dim() != 2 or tensor.shape[1] == target_cols:
-                return
-            new_tensor = tensor.new_full((tensor.shape[0], target_cols), fill_value)
-            copy_cols = min(tensor.shape[1], target_cols)
-            new_tensor[:, :copy_cols] = tensor[:, :copy_cols]
-            state_dict[name] = new_tensor
-
-        def _expand_2d_rows(name, target_rows, fill_value):
-            tensor = state_dict.get(name)
-            if tensor is None or tensor.dim() != 2 or tensor.shape[0] == target_rows:
-                return
-            new_tensor = tensor.new_full((target_rows, tensor.shape[1]), fill_value)
-            copy_rows = min(tensor.shape[0], target_rows)
-            new_tensor[:copy_rows] = tensor[:copy_rows]
-            state_dict[name] = new_tensor
-
-        _expand_1d("sensory_scale", target_dim, 1e-5)
-        _expand_1d("sensory_bias", target_dim, 0.0)
-        _expand_2d_cols("sensoryEmbed.0.weight", target_dim, 1e-5)
-        _expand_2d_rows("sensoryPupil.weight", target_pred_dim, 1e-5)
-        _expand_1d("sensoryPupil.bias", target_pred_dim, 0.0)
-
-        return state_dict
 
     @whocalled
     def resetMemory(self, context="inference"):

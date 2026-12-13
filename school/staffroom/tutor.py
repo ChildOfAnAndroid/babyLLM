@@ -18,9 +18,11 @@ import numpy as np
 import torch
 
 from brain.LAYERS.sensory_bus import SensoryBus
+from brain.LAYERS.byte_input import pack, advance
 from brain.LAYERS.stream_feedback import StreamFeedbackReader
 from brain.LAYERS.self_voice_trust import FeedbackSignal
 from config import *
+from utils.unk_observer import record as record_unknowns
 from SHKAIRA.notebook.tools.genBoi import makeSafeBoi
 from utils.helpers import empty_mps_cache, get_grad_stats
 from utils.mps_trace import mps_trace
@@ -63,15 +65,12 @@ class TUTOR:
         self.sensory_bus = SensoryBus(
             vision_device_index=vision_device_index,
             vision_backend=vision_backend,
-            vision_probe_indices=vision_probe_indices,
             vision_skip_indices=vision_skip_indices,
             vision_downsample=vision_downsample,
-            vision_step_interval=vision_step_interval,
-            audio_device_index=audio_device_index,
+            audio_device_name=audio_device_name,
             audio_sample_rate=audio_sample_rate,
             audio_frames_per_buffer=audio_frames_per_buffer,
-            audio_rms_scale=audio_rms_scale,
-            audio_step_interval=audio_step_interval,
+            ear_path=str(modelFilePath) + ".ear",
             temp_step_interval=temp_step_interval,
         )
         lock = _model_thread_lock or getattr(_model, "model_thread_lock", None)
@@ -185,6 +184,8 @@ class TUTOR:
         self.STATICpixelSeq = [torch.tensor([0.5, 0.5, 0.5], device=self.device)]
 
         self.pixelNow = None  # torch.tensor([0.5, 0.1, 0.5,], device = self.device)
+        self.tokenLevelCorrect = []
+        self.tokenLevelLosses = []
         self.pixelNext = None  # torch.tensor([0.6, 0.0, 0.6,], device = self.device)
         # Reusable pixel buffers — avoids per-token MPS alloc in getPixelForStep.
         # _pixel_cpu is filled with plain scalar writes (no alloc), then copied to
@@ -536,6 +537,7 @@ class TUTOR:
                             _inputTokenIndices=self.inputTokenIndices,
                             _targetTokenIndexSeq=self.targetTokenIndexSeq,
                             _BACKWARDwobbleLoss=None,
+                            _source_tokens=(*_inputSeq, *_targetSeq),
                         )
                         self.totalTurnAttempts += 1
 
@@ -893,7 +895,7 @@ class TUTOR:
                     self.saveFreqActions()
                 print("--- tutoring complete! ---")
                 if self.sensory_bus is not None:
-                    self.sensory_bus.cleanup()
+                    self.sensory_bus.end_lesson(live=stop_after_batch is not None)
         return
 
     def startTurnActions(self, _inputSeq, _targetSeq, _lastTurnLossDelta):
@@ -921,7 +923,7 @@ class TUTOR:
         return self.inputTokenIndices, self.targetTokenIndexSeq
 
     @whocalled
-    def trainStep(self, _inputTokenIndices, _targetTokenIndexSeq, _BACKWARDwobbleLoss):
+    def trainStep(self, _inputTokenIndices, _targetTokenIndexSeq, _BACKWARDwobbleLoss, _source_tokens=()):
         mps_trace("TRAIN_STEP_START", f"input_len={len(_inputTokenIndices)} target_len={len(_targetTokenIndexSeq)}")
         with self.counsellor.infodump("trainStep") as ʕっʘ‿ʘʔっ:
             # self.trainingStepCounter   += 1
@@ -944,6 +946,11 @@ class TUTOR:
             ar_buffer = buffer[
                 : len(inputSeqPredictions)
             ].clone()
+
+            source_rows = pack([getattr(t, "raw", None) for t in _source_tokens], self.device)
+            n_input = len(_inputTokenIndices)
+            fixed_bytes = source_rows[:n_input] if source_rows is not None else None
+            rolling_bytes = fixed_bytes.clone() if fixed_bytes is not None else None
 
             self.logitSeq = []  # raw output of each prediction
 
@@ -1018,11 +1025,14 @@ class TUTOR:
             if self.sensory_bus is not None:
                 self.sensory_bus.step(self.totalTurns)
                 self.model.cached_sensory = self.sensory_bus.get_tensor(self.device)
+                self.sensory_bus.update_senses(self.model, getattr(self, "predicted_stream_rgb", None))
                 self.model.cached_device_temp_c = (
                     self.sensory_bus.get_device_temp_c_tensor(self.device)
                 )
             else:
                 self.model.cached_sensory = None
+                self.model.cached_music = None
+                self.model.cached_sight = None
                 self.model.cached_device_temp_c = None
 
             if not skipPixels:
@@ -1087,6 +1097,7 @@ class TUTOR:
                                 _pixel=self.pixelNow,
                                 _training=True,
                                 _arInputSeq=ar_buffer,
+                                _rawBytes=fixed_bytes, _arBytes=rolling_bytes,
                                 _totAvgAbsDelta=self.totalAvgAbsDelta,
                             )
                     else:
@@ -1095,6 +1106,7 @@ class TUTOR:
                             _pixel=self.pixelNow,
                             _training=True,
                             _arInputSeq=ar_buffer,
+                            _rawBytes=fixed_bytes, _arBytes=rolling_bytes,
                             _totAvgAbsDelta=self.totalAvgAbsDelta,
                         )
                 except RuntimeError as e:
@@ -1247,6 +1259,8 @@ class TUTOR:
                             ar_buffer[1:].clone()
                         )
                     ar_buffer[-1] = int(nextTokenInput)
+                    if rolling_bytes is not None:
+                        advance(rolling_bytes, source_rows[n_input + j], sampledTokens)
                 isCorrect = nextTokenInput == predicted_index
                 self.gotIt = isCorrect
                 self.tiktiktik = nextTokenInput
@@ -1498,6 +1512,9 @@ class TUTOR:
                             self.model.optimizer.zero_grad(set_to_none=True)
                             empty_mps_cache()
                             return [], []
+                        if self.sensory_bus is not None:
+                            self.sensory_bus.learn_senses(self.model)
+                            self.model.remember_senses()
                         mps_trace("BACKWARD_AFTER", "optimizer=True")
                             
                         if profiler:
@@ -1801,6 +1818,8 @@ class TUTOR:
             ids = [int(idx) for idx in self.predictedTokenIndices]
             self.predictedTokenIndices = ids
             self.decodedTokenIndices = self.librarian.decodeIDs(ids)
+            record_unknowns(self, "lesson", ids, self.decodedTokenIndices,
+                            _inputTokenIndices, targets=_targetTokenIndexSeq)
 
             return self.predictedTokenIndices, self.logitSeq
 
@@ -1816,7 +1835,7 @@ class TUTOR:
         return {"rgb": rgb, "strength": .25 * remaining**2} if remaining else None
 
     @whocalled
-    def getPixelForStep(self, j):
+    def getPixelForStep(self, j, *, chat=False):
         # External colour is read once per step in trainStep and cached in self._ext_col_cache.
         # (Was: read babyStateFilePath every token — 269 file reads per step, mostly wasted
         #  because our own per-token write overwrites the file without preserving currentColour.)
@@ -1912,6 +1931,10 @@ class TUTOR:
                 red = min(max(red * brightness, 0.0), 1.0)
                 green = min(max(green * brightness, 0.0), 1.0)
                 blue = min(max(blue * brightness, 0.0), 1.0)
+
+        if chat:
+            # Follow the lesson pulse without changing its cached colour or target.
+            return torch.tensor((red, green, blue), dtype=torch.float32, device=self.device).clamp_(0, 1)
 
         # Fill CPU scratch buffer (no alloc) → single copy to MPS → fresh tensor via clamp()
         self._pixel_cpu[0] = red

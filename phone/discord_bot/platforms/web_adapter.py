@@ -304,7 +304,44 @@ class WebAdapter(PlatformAdapter):
             voice = getattr(twitch, "stream_voice", None)
             tutor = getattr(self.bot, "tutor", None)
             colour_input = getattr(tutor, "stream_colour", None)
+            # Counts only, on the existing loopback telemetry route.
+            count_chats = getattr(twitch, "chat_subscription_count", None)
+            try:
+                subscriptions = count_chats() if count_chats else None
+            except (AttributeError, RuntimeError, TypeError):
+                subscriptions = None
+            bus = getattr(tutor, "sensory_bus", None)
+            ear = getattr(bus, "ear", None)
+            sight = getattr(bus, "sight", None)
+            model = getattr(tutor, "model", None)
+            history = getattr(model, "sense_history", None)
+            pad = getattr(getattr(model, "scratchpad", None), "stats", {})
             return jsonify(
+                discord_ready=bool(getattr(self.bot, "is_ready", lambda: False)()),
+                twitch_chat_subscriptions=subscriptions,
+                optimizer_steps=getattr(getattr(model, "optimizer", None), "completed_steps", 0),
+                scratchpad_mix=pad.get("SCRATCH_temporal_mix"),
+                scratchpad_spread=pad.get("SCRATCH_slot_spread"),
+                window_changes=getattr(model, "window_changes", {}),
+                window_gradients=getattr(model, "window_gradients", {}),
+                sensory_history_length=len(history) if history is not None else 0,
+                byte_gradient_seen=getattr(getattr(tutor, "model", None), "byte_gradient_seen", False),
+                byte_chat_steps=getattr(getattr(tutor, "model", None), "byte_chat_steps", 0),
+                byte_lesson_steps=getattr(getattr(tutor, "model", None), "byte_lesson_steps", 0),
+                vision_status=getattr(sight, "status", None),
+                vision_frames=getattr(sight, "frames", 0),
+                vision_filter_updates=getattr(sight, "filter_updates", 0),
+                vision_switch_updates=getattr(sight, "switch_updates", 0),
+                body_updates=getattr(sight, "updates", 0),
+                thermal_available=getattr(bus, "thermal", None) is not None,
+                temperature_available=getattr(bus, "_last_temp_c", None) is not None,
+                music_input_active=getattr(getattr(tutor, "model", None), "cached_music", None) is not None,
+                audio_status=getattr(ear, "status", getattr(bus, "audio_status", None)),
+                ear_filter_updates=getattr(ear, "filter_updates", 0),
+                ear_switch_updates=getattr(ear, "switch_updates", 0),
+                ear_seconds=getattr(ear, "seconds", 0),
+                audio_stream_open=getattr(bus, "audio_stream", None) is not None,
+                planner_observation=getattr(getattr(self.bot, "autonomy", None), "last_observation", None),
                 predicted_rgb=getattr(tutor, "predicted_stream_rgb", None),
                 colour_leak=colour_input() if colour_input else None,
                 generated_ids=list(ids.copy()) if ids is not None else [],

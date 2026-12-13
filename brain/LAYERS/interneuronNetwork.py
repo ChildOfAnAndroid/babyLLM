@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torch.nn.functional import gelu
 
 from config import *
+from brain.LAYERS.windows import fractional_means
 from school.staffroom.counsellor import COUNSELLOR
 from utils.helpers import clamp_param, init_history_buffers, history_mean
 
@@ -690,29 +691,7 @@ class INTERNEURON_NETWORK(nn.Module):
                 ʕっʘ‿ʘʔっ("activations.shape")
             if len(activations.shape) == 1:
                 activations = activations.unsqueeze(0)
-            seqLen, embedDim = activations.shape
-
-            # PADDING ENSURES UNDERLYING DATA HAS CORRECT TENSOR/VECTOR SHAPE FOR THE MASK
-            maxLen = self.numTokensPerStep
-            if debugPrints:
-                ʕっʘ‿ʘʔっ("pad activations to maxLen")
-            padded = torch.zeros((maxLen, embedDim), device=self.device)
-            tail = activations[-maxLen:]
-            padded[-tail.shape[0] :] = tail
-
-            if debugPrints:
-                ʕっʘ‿ʘʔっ("cumulative sum")
-            cumsum = F.pad(padded, (0, 0, 1, 0)).cumsum(dim=0)
-
-            windowSizes = torch.ceil(windowTensor.squeeze(1)).clamp(1, maxLen).long()
-            start_idx = maxLen - windowSizes
-
-            if debugPrints:
-                ʕっʘ‿ʘʔっ("gather sums")
-            sums = cumsum[maxLen].unsqueeze(0) - cumsum[start_idx]
-            means = sums / windowTensor
-
-            return means
+            return fractional_means(activations, windowTensor, self.numTokensPerStep)
 
     @whocalled
     def INN_getStats(self):
