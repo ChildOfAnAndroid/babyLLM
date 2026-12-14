@@ -49,3 +49,8 @@ def test_private_chat_uses_babys_existing_message_and_generation_paths(monkeypat
     result = asyncio.run(adapter._handle_web_chat_async(author='private_bridge', text='hello', raw_data={}))
     assert messages == [('web', 'private_bridge', 'hello')]
     assert result == 'bby thought'
+
+def test_private_bridge_uses_conversational_speaker_label():
+    adapter = WebAdapter(SimpleNamespace())
+    assert adapter.format_message("private_bridge", "hello") == "visitor: hello"
+    assert adapter.format_message("ordinary_user", "hello") == "ordinary_user: hello"
