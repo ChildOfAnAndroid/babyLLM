@@ -955,8 +955,9 @@ class WebAdapter(PlatformAdapter):
         pass
 
     def format_message(self, user: str, text: str) -> str:
-        """Format message for web"""
-        return f"{user}: {text}"
+        """Format web dialogue without exposing internal routing identities."""
+        speaker = "visitor" if str(user or "").strip().lower() == "private_bridge" else user
+        return f"{speaker}: {text}"
 
     def is_command_allowed(self, command_name: str) -> bool:
         """All commands allowed on web"""
