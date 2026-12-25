@@ -46,6 +46,20 @@ def temporal_mix(query, pixel):
     return logit.sigmoid()
 
 
+SLOT_RMS_LIMIT = 1.0
+
+
+def cap_rows(x, limit=SLOT_RMS_LIMIT):
+    """Shrink any row whose RMS exceeds the limit, keeping its direction.
+
+    Writes and erases only mix capped rows, so the buffer stays within the cap.
+    Without it the write value grew unchecked: by December 2026 slots reached
+    RMS ~155 (row norm 397,000 at most).
+    """
+    rms = x.pow(2).mean(-1, keepdim=True).sqrt()
+    return x * (limit / rms.clamp_min(limit))
+
+
 def write_slots(slots, value, weights, amount, mix):
     """Interpolate between similarity writes and advancing one token in time."""
     retained = (1 - amount) * slots
@@ -205,6 +219,12 @@ class SCRATCHPAD(nn.Module):
                 receipt.update(restored.contiguous().numpy().tobytes())
             print(f"[SCRATCHPAD] Restored {self.num_slots} slots and usage, "
                   f"visits={self.visits}, sha256={receipt.hexdigest()}")
+            with torch.no_grad():
+                over = int((self.buffer.pow(2).mean(-1).sqrt() > SLOT_RMS_LIMIT).sum())
+                if over:
+                    self.buffer.copy_(cap_rows(self.buffer))
+                    print(f"[SCRATCHPAD] Shrank {over} slots to RMS {SLOT_RMS_LIMIT}, "
+                          f"keeping their direction")
 
     @whocalled
     def forward(self, _input, pixel=None):
@@ -241,7 +261,7 @@ class SCRATCHPAD(nn.Module):
             # === WRITE: Store current thought in scratch pad ===
             write_q = self.write_query(current)  # What are we writing about?
             write_k = self.write_key(current)  # Where should it go?
-            write_v = self.write_value(current) * gain  # What should we store?
+            write_v = cap_rows(self.write_value(current) * gain)  # What should we store?
             write_g = torch.sigmoid(self.write_gate(current))  # Should we write?
 
             # Content-based addressing: find similar slots

@@ -40,3 +40,19 @@ def test_probe_is_observational(tmp_path,device):
     assert row['alignment']['Language']>0>row['alignment']['Pixel']
     assert row['replay_error']<.001
     assert row['double_change']>0
+
+
+def test_records_name_the_largest_gradients_even_when_not_finite(tmp_path):
+    p = torch.nn.Parameter(torch.tensor([.1, .2]))
+    model = SimpleNamespace(named_parameters=lambda: [("inputBlend", p)],
+                            optimizer=SophiaG([p], .0005, (.965, .99), .05), gradientClipMaxNorm=1.,
+                            last_grad_top=[("scratchpad.read_query.weight", float("inf")), ("embed.weight", 2.5)])
+    loss = p.square().sum()
+    obs = Observation(model, dict(Language=loss), None)
+    loss.backward()
+    model.last_grad_norm_before_clip = torch.nn.utils.clip_grad_norm_([p], 1.).item()
+    model.last_grad_norm_after_clip = p.grad.norm().item()
+    obs.capture(model)
+    model.optimizer.step()
+    obs.finish(model, tmp_path / "weather")
+    assert recent(tmp_path / "weather")[0]["top"] == [["scratchpad.read_query.weight", "inf"], ["embed.weight", 2.5]]

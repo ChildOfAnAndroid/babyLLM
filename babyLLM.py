@@ -2149,6 +2149,11 @@ class BABYLLM(nn.Module):
             )
             self.gradientClipMaxNorm = clipValue.item()
             self.last_grad_norm_before_clip = total_grad_norm.item() if hasattr(total_grad_norm, "item") else float(total_grad_norm)
+            # Name the largest pre-clip gradients (non-finite first) so spikes have a source.
+            self.last_grad_top = sorted(
+                telemetry["norms"].items(),
+                key=lambda kv: -(kv[1] if math.isfinite(kv[1]) else math.inf),
+            )[:5]
 
             # Compute gradient norm after clipping
             with torch.no_grad():

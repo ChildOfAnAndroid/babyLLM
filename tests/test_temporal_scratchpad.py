@@ -138,3 +138,35 @@ def test_save_load_exact_scratchpad_and_clock(monkeypatch, tmp_path, device):
         del state['visits']
         with pytest.raises(ValueError):
             pad.load_state_dict(state)
+
+
+def test_cap_rows_shrinks_only_loud_rows_and_keeps_direction():
+    rows = torch.tensor([[300., -400.], [.3, .4]])
+    capped = scratchpad.cap_rows(rows)
+    torch.testing.assert_close(capped[1], rows[1])
+    assert capped[0].pow(2).mean().sqrt().item() == pytest.approx(scratchpad.SLOT_RMS_LIMIT)
+    torch.testing.assert_close(capped[0] / capped[0].norm(), rows[0] / rows[0].norm())
+
+
+def test_loud_writes_and_saved_buffers_stay_within_the_cap(monkeypatch):
+    monkeypatch.setattr(scratchpad, "numNeurons", 8)
+    pad = scratchpad.SCRATCHPAD(SimpleNamespace(infodump=lambda _: nullcontext()), _device="cpu")
+    limit = scratchpad.SLOT_RMS_LIMIT * 1.0001
+    with torch.no_grad():
+        pad.project_down.weight.fill_(5.)
+        pad.write_value.weight.fill_(5.)
+        pad.write_strength.fill_(10.)
+        pad.write_gate.bias.fill_(10.)
+        for _ in range(20):
+            pad(torch.full((1, 8), 100.))
+    assert pad.buffer.abs().max() > 0
+    assert pad.buffer.pow(2).mean(-1).sqrt().max() <= limit
+    state = pad.state_dict()
+    loud = torch.zeros_like(state["buffer"])
+    loud[0, :2] = torch.tensor([3e5, -4e5])
+    loud[1, 0] = .5
+    state["buffer"] = loud
+    pad.load_state_dict(state, strict=True)
+    assert pad.buffer.pow(2).mean(-1).sqrt().max() <= limit
+    assert pad.buffer[0, 0] > 0 > pad.buffer[0, 1]
+    assert pad.buffer[1, 0] == .5
