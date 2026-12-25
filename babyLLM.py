@@ -2347,9 +2347,10 @@ class BABYLLM(nn.Module):
                     "B_gradClip": self.gradientClipMaxNorm,
                     "B_gradNormPreClip": self.last_grad_norm_before_clip,
                 }
-                # Gradient reaching each learned window set (and the scratchpad gates).
+                # Gradient reaching each learned window set (and the scratchpad gates),
+                # as log10: these are often 1e-8 or smaller and would print as 0.000000.
                 for _name, _norm in self.window_gradients.items():
-                    self.backwardStats[f"G_window_{_name}"] = _norm
+                    self.backwardStats[f"G_window_{_name}_log10"] = math.log10(_norm + 1e-30)
                 if debugPrints:
                     ʕっʘ‿ʘʔっ("update self.stats with self.backwardStats")
                 self.stats.update(self.backwardStats)

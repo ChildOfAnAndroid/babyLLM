@@ -44,7 +44,7 @@ def test_sense_head_char_path_and_gradient_stats_are_shown():
         "L_sens_logit_absmax", "L_sensPupil_w_norm", "B_charEmbed_OUT_norm",
         "B_charProj_W_norm", "B_blendChar", "B_selfVoiceTrust", "B_gradNormPreClip",
         "B_floatMemory2Length", "7L_5_logitNorm_weight_norm", "7B_x_FINALlogits_norm",
-        "SCRATCH_read_temperature", "G_window_tangling", "G_window_short",
+        "SCRATCH_read_temperature", "G_window_tangling_log10", "G_window_short_log10",
     }
     assert wanted <= SHOWN, sorted(wanted - SHOWN)
     for key in wanted - {"SCRATCH_read_temperature"}:
@@ -59,7 +59,7 @@ def test_neuron_stats_reach_the_tutor():
 
 def test_new_stats_land_in_a_named_section_not_misc():
     patterns = sections()
-    for key in ("AR_braid_norm", "MINI_TANGLE_embed_gate", "G_window_long",
+    for key in ("AR_braid_norm", "MINI_TANGLE_embed_gate", "G_window_long_log10",
                 "SCRATCH_read_temperature", "L_sens_logit_std", "B_selfVoiceTrust",
                 "7L_5_logitNorm_bias_norm", "3N_x_actOut_norm"):
         assert any(p.match(key) for p in patterns), key

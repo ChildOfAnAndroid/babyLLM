@@ -662,15 +662,15 @@ mostImportantStats += [
     "B_floatMemory2Length",
     "B_selfVoiceTrust",
     "B_gradNormPreClip",
-    # GRADIENT reaching each learned window set and the scratchpad gates
-    "G_window_long",
-    "G_window_short",
-    "G_window_tangling",
-    "G_window_tangling_fraction",
-    "G_window_write",
-    "G_window_erase",
-    "G_window_pixel",
-    "G_window_timing",
+    # GRADIENT (log10) reaching each learned window set and the scratchpad gates
+    "G_window_long_log10",
+    "G_window_short_log10",
+    "G_window_tangling_log10",
+    "G_window_tangling_fraction_log10",
+    "G_window_write_log10",
+    "G_window_erase_log10",
+    "G_window_pixel_log10",
+    "G_window_timing_log10",
 ]
 
 allRecordedOtherStats = ["l"]
