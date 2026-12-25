@@ -206,7 +206,7 @@ learningRate = 0.0005  # // 0.00065 // 0.00005 // 0.0s001 //
 learningRateGOAL = 0.0005
 temperatureGOAL = 1.0
 temperatureSoftClampStrength = 0.04  # was effectively 0.4 in loss; 5x weaker so temp can drift without getting pinned
-optimizerName = "BoundedRMS"
+optimizerName = "Sophia"
 # activationFunction = gelu   # // leakyRelu // relu // relu6 // gelu //
 
 # gradientClipMaxNorm = 1.0

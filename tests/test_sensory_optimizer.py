@@ -3,7 +3,7 @@ import torch
 from torch import nn
 
 from brain.LAYERS.music import SenseLearner
-from brain.optimizer import BoundedRMS
+from brain.optimizer import SophiaG
 
 
 def test_adam_history_and_weights_survive_conversion_and_resume(tmp_path):
@@ -15,7 +15,7 @@ def test_adam_history_and_weights_survive_conversion_and_resume(tmp_path):
     counts = (17, 10, 11)
     torch.save(dict(net=layer.state_dict(), optim=adam.state_dict(), counts=counts), path)
     learner = SenseLearner(path, nn.Linear(3, 2))
-    assert isinstance(learner.optim, BoundedRMS)
+    assert isinstance(learner.optim, SophiaG)
     assert (learner.updates, learner.filter_updates, learner.switch_updates) == counts
     for old, new in zip(layer.parameters(), learner.net.parameters()):
         assert torch.equal(old, new)

@@ -17,7 +17,7 @@ def test_sight(tmp_path, action):
     cam = bus.vision_bus = Mock(enabled=True)
     cam.read.return_value = None if action == "missing" else np.full((32,32,3), 120, np.uint8)
     model = SimpleNamespace(cached_sensory=torch.ones(9), cached_music=torch.ones(9),
-                            sensoryEmbed=nn.Sequential(nn.Linear(9,64),nn.Tanh(),nn.Linear(64,16)))
+                            sensoryEmbed=nn.Sequential(nn.Linear(9,128),nn.Tanh(),nn.Linear(128,16)))
     if action == "off":
         eye.mute.touch()
     choices = [0] if action == "skip" else [1]*4 if action == "cap" else [1,0]
@@ -28,6 +28,7 @@ def test_sight(tmp_path, action):
         assert bus.body[-4:] == (0.,0.,2/3,1.)
         bus.update_senses(model, (40,80,90))
     assert model.cached_sight is not None
+    assert (model.cached_timing is not None) == (action in ("cap", "look"))
     assert cam.read.call_count == {"look":1,"cap":4,"missing":1}.get(action,0)
     if action != "off":
         cam.cleanup.assert_called_once()

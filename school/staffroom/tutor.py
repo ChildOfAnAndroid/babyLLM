@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from brain.LAYERS.sensory_bus import SensoryBus
+from brain.gradient_weather import Observation
 from brain.LAYERS.byte_input import pack, advance
 from brain.LAYERS.stream_feedback import StreamFeedbackReader
 from brain.LAYERS.self_voice_trust import FeedbackSignal
@@ -1026,6 +1027,7 @@ class TUTOR:
                 self.model.cached_sensory = None
                 self.model.cached_music = None
                 self.model.cached_sight = None
+                self.model.cached_timing = None
                 self.model.cached_device_temp_c = None
 
             if not skipPixels:
@@ -1063,9 +1065,6 @@ class TUTOR:
                         )
                     else:
                         self.pixelNow = self.pixelNext  # no clone needed — getPixelForStep returns a fresh tensor via clamp()
-                        _prev_pixel_rgb = (
-                            self._pixel_float_rgb
-                        )  # capture before call updates it
                         self.pixelNext = self.getPixelForStep(j)
                         if debugPrints:
                             print(
@@ -1105,17 +1104,6 @@ class TUTOR:
                 except RuntimeError as e:
                     print("TUTOR.trainStep.forward failed!", e)
                     return [], []
-                predictedRGB = self.model.predPixel
-                if debugPrints:
-                    print(f"guess: {predictedRGB}")
-                if debugPrints:
-                    print("predictedRGB:", predictedRGB.tolist())
-                if debugPrints:
-                    print("EMBED (mean):", self.model.latestTokenEmbed.mean().item())
-
-                if forwardProfiler:
-                    print(prof.key_averages().table())
-
                 if debugPrints:
                     ʕっʘ‿ʘʔっ("getResponseFromLogits")
                 predy = getattr(predictedTokenIndex, "_cached_token_id", None)
@@ -1159,72 +1147,6 @@ class TUTOR:
                 )
                 self.predictedTokenIndices.append(predicted_index)
 
-                # -- RGB visual tracker --
-                if not skipPixels and (
-                    hasattr(self.model, "latestTokenEmbed")
-                    and hasattr(self.model, "pixelPupil")
-                    and hasattr(self.model, "nextPixelTarget")
-                ):
-                    # last token's RGB prediction
-                    # rp/gp/bp: prompt pixel = previous iter's getPixelForStep floats (no GPU sync needed)
-                    # rt/gt/bt: target pixel = current iter's getPixelForStep floats (no GPU sync needed)
-                    # r/g/b: model's predicted colour — still needs GPU→CPU sync for JSON write
-                    rp = int(_prev_pixel_rgb[0] * 255)
-                    gp = int(_prev_pixel_rgb[1] * 255)
-                    bp = int(_prev_pixel_rgb[2] * 255)
-                    r, g, b = (predictedRGB * 255).int().tolist()
-                    self.predicted_stream_rgb = tuple(max(0, min(255, value)) for value in (r, g, b))
-                    rt = int(self._pixel_float_rgb[0] * 255)
-                    gt = int(self._pixel_float_rgb[1] * 255)
-                    bt = int(self._pixel_float_rgb[2] * 255)
-
-                    slice1 = self.char1
-                    slice2 = self.char2
-                    slice3 = self.char3
-
-                    pixelDist = abs(r - rt) + abs(g - gt) + abs(b - bt)
-
-                    MAX_FULL_SAFEBOIS = 64
-
-                    if self.numTokensPerStep <= MAX_FULL_SAFEBOIS:
-                        pass
-                    else:
-                        # boiLen1 = len(self.char1)
-                        # boiLen2 = len(self.char2)
-                        # boiLen3 = len(self.char3)
-
-                        # slice1 = self.char1[j % boiLen1]
-                        # slice2 = self.char2[j % boiLen2]
-                        # slice3 = self.char3[j % boiLen3]
-                        slice1 = "."
-                        smallDist = pixelDist * 0.01
-                        slice2 = f"{smallDist:.0f}"
-                        slice3 = slice2
-
-                    pixelThresh = 1
-                    self.avgPixelDist += pixelDist
-
-                    # prompt_block = f"\x1b[48;2;{rp};{gp};{bp}m\x1b[38;2;{r};{g};{b}m{slice1}\x1b[0m"
-                    if (r, g, b) == (rt, gt, bt):
-                        invert_r, invert_g, invert_b = 255 - r, 255 - g, 255 - b
-                        # Bold 1, Underline 4
-                        pred_block = f"\x1b[1;4;48;2;{invert_r};{invert_g};{invert_b}m\x1b[38;2;{rt};{gt};{bt}m{slice1}\x1b[0m"
-                    elif pixelDist <= pixelThresh:
-                        invert_r, invert_g, invert_b = 255 - r, 255 - g, 255 - b
-                        # Bold 1, Underline 4, Yellow text 38;5;226
-                        pred_block = f"\x1b[1;4;48;2;{invert_r};{invert_g};{invert_b}m\x1b[38;5;226m{slice2}\x1b[0m"
-                    else:
-                        pred_block = f"\x1b[48;2;{r};{g};{b}m\x1b[38;2;{rt};{gt};{bt}m{slice2}\x1b[0m"
-                    tgt_block = f"\x1b[48;2;{rt};{gt};{bt}m\x1b[38;2;{r};{g};{b}m{slice3}\x1b[0m"
-                    if debugPrints:
-                        print(
-                            "PRED:", r, g, b, "TARGET:", rt, gt, bt, "DIST:", pixelDist
-                        )
-
-                    # self.rgbPromptBar     += prompt_block
-                    self.rgbPredictionBar += pred_block
-                    self.rgbTargetBar += tgt_block
-
                 sampledTokens = (
                     scheduledSampling and random.random() < self.scheduledSamplingRate
                 )
@@ -1254,14 +1176,15 @@ class TUTOR:
                     ar_buffer[-1] = int(nextTokenInput)
                     if rolling_bytes is not None:
                         advance(rolling_bytes, source_rows[n_input + j], sampledTokens)
-                isCorrect = nextTokenInput == predicted_index
+                # Sampling changes the next input, never the answer key.
+                isCorrect = _targetTokenIndexSeq[j] == predicted_index
                 self.gotIt = isCorrect
                 self.tiktiktik = nextTokenInput
                 self.model.targetTokenFromTutor = _targetTokenIndexSeq[j]
                 self.tokenLevelCorrect.append(1.0 if isCorrect else 0.0)
                 if debugPrints:
                     print(
-                        f"isCorrect = {isCorrect} for target: {nextTokenInput} vs guess: {predicted_index}... tokenLevelCorrect = {self.tokenLevelCorrect}"
+                        f"isCorrect = {isCorrect} for target: {_targetTokenIndexSeq[j]} vs guess: {predicted_index}... tokenLevelCorrect = {self.tokenLevelCorrect}"
                     )
 
                 if debugPrints:
@@ -1295,6 +1218,7 @@ class TUTOR:
                             # with a consented later human response as evidence.
                             feedback_signal = FeedbackSignal(int(feedback))
 
+                    terms = {} if j == L - 1 else None
                     stepLoss = self.model.computeLoss(
                         _logits=logits,
                         _targetTokenIndex=_targetTokenIndexSeq[j],
@@ -1302,7 +1226,7 @@ class TUTOR:
                         _learningRateGOAL=self.learningRateGOAL,
                         _perfectTokens=self.perfectTokens,
                         _token_loss_weight=token_loss_weight,
-                        _feedback_signal=feedback_signal,
+                        _feedback_signal=feedback_signal, _observe_terms=terms,
                     )
 
                     # Exact excitement attribution.
@@ -1353,6 +1277,62 @@ class TUTOR:
                     chunk_loss = scaled_loss if chunk_loss is None else chunk_loss + scaled_loss
                     if debugPrints:
                         print(f"self.tokenLevelLosses = {self.tokenLevelLosses}")
+
+                # -- RGB visual tracker --
+                # computeLoss produces this token's prediction against the
+                # already frozen target. Only later pixels may feed it back.
+                if not skipPixels and getattr(self.model, "has_pixel_prediction", False):
+                    r, g, b = (self.model.predPixel.detach() * 255).int().tolist()
+                    self.predicted_stream_rgb = tuple(max(0, min(255, v)) for v in (r, g, b))
+                    rt = int(self._pixel_float_rgb[0] * 255)
+                    gt = int(self._pixel_float_rgb[1] * 255)
+                    bt = int(self._pixel_float_rgb[2] * 255)
+
+                    slice1 = self.char1
+                    slice2 = self.char2
+                    slice3 = self.char3
+
+                    pixelDist = abs(r - rt) + abs(g - gt) + abs(b - bt)
+
+                    MAX_FULL_SAFEBOIS = 64
+
+                    if self.numTokensPerStep <= MAX_FULL_SAFEBOIS:
+                        pass
+                    else:
+                        # boiLen1 = len(self.char1)
+                        # boiLen2 = len(self.char2)
+                        # boiLen3 = len(self.char3)
+
+                        # slice1 = self.char1[j % boiLen1]
+                        # slice2 = self.char2[j % boiLen2]
+                        # slice3 = self.char3[j % boiLen3]
+                        slice1 = "."
+                        smallDist = pixelDist * 0.01
+                        slice2 = f"{smallDist:.0f}"
+                        slice3 = slice2
+
+                    pixelThresh = 1
+                    self.avgPixelDist += pixelDist
+
+                    if (r, g, b) == (rt, gt, bt):
+                        invert_r, invert_g, invert_b = 255 - r, 255 - g, 255 - b
+                        # Bold 1, Underline 4
+                        pred_block = f"\x1b[1;4;48;2;{invert_r};{invert_g};{invert_b}m\x1b[38;2;{rt};{gt};{bt}m{slice1}\x1b[0m"
+                    elif pixelDist <= pixelThresh:
+                        invert_r, invert_g, invert_b = 255 - r, 255 - g, 255 - b
+                        # Bold 1, Underline 4, Yellow text 38;5;226
+                        pred_block = f"\x1b[1;4;48;2;{invert_r};{invert_g};{invert_b}m\x1b[38;5;226m{slice2}\x1b[0m"
+                    else:
+                        pred_block = f"\x1b[48;2;{r};{g};{b}m\x1b[38;2;{rt};{gt};{bt}m{slice2}\x1b[0m"
+                    tgt_block = f"\x1b[48;2;{rt};{gt};{bt}m\x1b[38;2;{r};{g};{b}m{slice3}\x1b[0m"
+                    if debugPrints:
+                        print(
+                            "PRED:", r, g, b, "TARGET:", rt, gt, bt, "DIST:", pixelDist
+                        )
+
+                    # self.rgbPromptBar     += prompt_block
+                    self.rgbPredictionBar += pred_block
+                    self.rgbTargetBar += tgt_block
 
                 try:
                     JSONtokenCorrect = bool(isCorrect)
@@ -1488,6 +1468,16 @@ class TUTOR:
                         self.stepLossFloat = BACKWARDloss_val
                         self.stats["loss"] = self.stepLossFloat
                         
+                        self.model._step_observation = None
+                        if terms:
+                            try:
+                                if windowEntropyBonus:
+                                    terms["Window & memory"] = WE_terms
+                                self.model._step_observation = Observation(self.model, terms, self.pixelNow)
+                            except Exception as exc:
+                                print("[gradient weather] probe skipped", exc)
+                            finally:
+                                terms.clear()
                         mps_trace("BACKWARD_BEFORE", "optimizer=True")
                         try:
                             if profiler:
@@ -1505,6 +1495,12 @@ class TUTOR:
                             self.model.optimizer.zero_grad(set_to_none=True)
                             empty_mps_cache()
                             return [], []
+                        observation, self.model._step_observation = self.model._step_observation, None
+                        if observation is not None:
+                            try:
+                                observation.finish(self.model)
+                            except Exception as exc:
+                                print("[gradient weather] report skipped", exc)
                         if self.sensory_bus is not None:
                             self.sensory_bus.learn_senses(self.model)
                             self.model.remember_senses()
@@ -1831,6 +1827,18 @@ class TUTOR:
         remaining = max(0.0, 1.0 - (time.monotonic() - updated) / 12.0)
         return {"rgb": rgb, "source": source, "strength": .25 * remaining**2} if remaining else None
 
+    def colour_expression(self):
+        # Same pre-render RGB decision as streamTrace.ts. No browser required.
+        predicted = getattr(self, "predicted_stream_rgb", None)
+        avatar = self._ext_col_cache
+        tint = self.stream_colour()
+        base = predicted if predicted is not None else avatar
+        shown = base
+        if base is not None and tint:
+            shown = tuple(v + (c - v) * tint["strength"] for v, c in zip(base, tint["rgb"]))
+        difference = None if predicted is None else tuple(c - v for c, v in zip(shown, predicted))
+        return predicted, shown, difference, avatar, tint
+
     @whocalled
     def getPixelForStep(self, j, *, chat=False):
         x = (j + 1) / (self.numTokensPerStep + self.trainingStepCounter % 10)
@@ -1890,17 +1898,12 @@ class TUTOR:
         )
         blue = min(blue, 1.0)
 
-        sprite = self._ext_col_cache
-        if sprite is not None:
-            red, green, blue = (.75 * v + .25 * c / 255 for v, c in zip((red, green, blue), sprite))
-
-        stream_tint = self.stream_colour()
-        if stream_tint is not None:
-            strength = stream_tint["strength"]
-            ext_r, ext_g, ext_b = stream_tint["rgb"]
-            red += (ext_r / 255.0 - red) * strength
-            green += (ext_g / 255.0 - green) * strength
-            blue += (ext_b / 255.0 - blue) * strength
+        predicted, shown, difference, avatar, tint = self.colour_expression()
+        if shown is not None:
+            red, green, blue = (.75 * v + .25 * c / 255 for v, c in zip((red, green, blue), shown))
+        elif tint:
+            red, green, blue = (v + (c / 255 - v) * tint["strength"]
+                               for v, c in zip((red, green, blue), tint["rgb"]))
 
         eye = getattr(self.sensory_bus, "sight", None)
         if eye is not None:
@@ -1909,9 +1912,16 @@ class TUTOR:
                 red, green, blue = (min(1., max(0., v + change))
                                     for v, change in zip((red, green, blue), shift))
 
+        # Carry the detached observation with this exact pixel through the
+        # one-step target queue. A chat turn cannot overwrite a lesson cue.
+        observation = None
+        if predicted is not None:
+            observation = tuple(v / 255 for v in (*predicted, *shown, *difference, *(avatar or (0, 0, 0))))
         if chat:
             # Follow the lesson pulse without changing its cached colour or target.
-            return torch.tensor((red, green, blue), dtype=torch.float32, device=self.device).clamp_(0, 1)
+            pixel = torch.tensor((red, green, blue), dtype=torch.float32, device=self.device).clamp_(0, 1)
+            pixel.colour_observation = observation
+            return pixel
 
         # Fill CPU scratch buffer (no alloc) → single copy to MPS → fresh tensor via clamp()
         self._pixel_cpu[0] = red
@@ -1936,6 +1946,7 @@ class TUTOR:
             )
             print(f"pixelpret {pixelPret}")
 
+        pixelPret.colour_observation = observation
         return pixelPret
 
     @whocalled

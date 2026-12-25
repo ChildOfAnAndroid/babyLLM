@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import regex as _regex
 from html import unescape
 
 write_locks = {}
@@ -213,15 +214,27 @@ URL = re.compile(r"(?i)\b(?:https?://|www\.|ftp://|mailto:|//[a-z0-9])[^\s<>()]+
 MARKDOWN_LINK = re.compile(
     r"(?i)\[[^\]\n]{1,180}\]\((?:https?://|www\.)[^)\n]{1,2000}\)"
 )
-HTMLISH_TAG = re.compile(r"(?i)</?[a-z][^>\n]{0,120}>")
-ANGLE_TAG = re.compile(r"<[^>\n]{1,120}>")
+# Require evidence of markup. In particular a lone <b> can be a comparison.
+# Quoted attribute values may contain '>' without ending a tag.
+MARKUP_TAG = re.compile(
+    r"""<!--.*?-->|<!doctype[ \t]+[^<>\n]+>"""
+    r"""|</[a-z][\w:.-]*[ \t]*>"""
+    r"""|<(?P<tag>[a-z][\w:.-]*)[ \t]*>(?=[^\n]{0,4096}?</(?P=tag)[ \t]*>)"""
+    r"""|<[a-z][\w:.-]*[ \t]*/>"""
+    r"""|<(?:br|hr|img|input|meta|link|div|span|table|tr|td|th|tbody|html|head|body|"""
+    r"""script|style|iframe|ul|ol|li|blockquote|pre|strong|h[1-6])[ \t]*>"""
+    r"""|<[a-z][\w:.-]*[ \t]+[\w:.-]+[ \t]*=(?:[^<>"'\n]++|"[^"\n]*"|'[^'\n]*')*+>"""
+    r"""|<(?:unk|eos|sos|pad|end|@[!&]?\d+|#\d+|t:\d+(?::[tTdDfFR])?)>""",
+    re.IGNORECASE,
+)
 LONG_HASH_TOKEN = re.compile(
     r"\b(?:[a-f0-9]{16,}|[a-z0-9][a-z0-9_/%=+.-]{40,})\b", re.IGNORECASE
 )
+# A field delimiter is required. Ordinary chat can begin with "to" or "from".
 EMAIL_HEADER_LINE = re.compile(
     r"^\s*(?:from|to|cc|bcc|subject|date|sent|reply-to|message-id|return-path|"
-    r"attachments?|attachment|reactions?|inbox|outbox|forwarded message|skip to content)\b"
-    r"(?:\s*:|\s+says\s*:|\s+is\s*:)?\s*.*$",
+    r"attachments?|reactions?|inbox|outbox|forwarded message|skip to content)"
+    r"(?:[ \t]+(?:says|is))?[ \t]*:",
     re.IGNORECASE,
 )
 QUOTE_REPLY_LINE = re.compile(r"^\s*on .{0,220}\bwrote:\s*$", re.IGNORECASE)
@@ -535,8 +548,7 @@ def _strip_inline_artifacts(line):
     line = MARKDOWN_LINK.sub(" ", line)
     line = URL.sub(" ", line)
     line = EMAIL.sub(" ", line)
-    line = HTMLISH_TAG.sub(" ", line)
-    line = ANGLE_TAG.sub(" ", line)
+    line = MARKUP_TAG.sub(" ", line)
     line = re.sub(r"\s+", " ", line).strip()
     return line
 
@@ -605,6 +617,23 @@ def is_artifact_heavy_line(line):
     return False
 
 
+# Share the short-reply exception with chat admission. A stray separator or
+# invisible formatting character alone must not pass as an emoji sequence.
+_SHORT_REPLY = _regex.compile(
+    r"(?:[+-]?\d{1,5}[!?.]?|\d(?:[ \t]+\d){1,4}|[!?]{1,3}"
+    r"|\d{1,4}(?:[ \t]*[<>]=?[ \t]*\d{1,4}){1,3}|<3[ \t]*>[._-]<"
+    r"|[;:=8][-']?[()dpox/\\3|*]|[()][-']?[:;=]|<3|</3|♡|>[._-]<|>:[()dp]|[.]{2,3}"
+    r"|(?:\p{Extended_Pictographic}\ufe0f?\p{Emoji_Modifier}?"
+    r"(?:\u200d\p{Extended_Pictographic}\ufe0f?\p{Emoji_Modifier}?)*"
+    r"|\p{Regional_Indicator}{2}|[0-9#*]\ufe0f?\u20e3){1,4})",
+    _regex.IGNORECASE,
+)
+
+
+def is_short_reply(text):
+    return len(text) <= 16 and _SHORT_REPLY.fullmatch(text) is not None
+
+
 def strip_artifact_lines(text, min_chars=3):
     raw_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     if not raw_text:
@@ -632,7 +661,7 @@ def strip_artifact_lines(text, min_chars=3):
             continue
         if is_artifact_heavy_line(line):
             continue
-        if len(line) < min_chars and not re.search(r"[a-z]", line, re.IGNORECASE):
+        if len(line) < min_chars and not is_short_reply(line) and not re.search(r"[a-z]", line, re.IGNORECASE):
             continue
         cleaned_lines.append(line)
 
@@ -664,8 +693,7 @@ def clean_text(text, *, random_variations=True):
     text = EMAIL.sub(" emailaddress ", text)
     text = MARKDOWN_LINK.sub(" [url] ", text)
     text = URL.sub(" [url] ", text)
-    text = HTMLISH_TAG.sub(" ", text)
-    text = ANGLE_TAG.sub(" ", text)
+    text = MARKUP_TAG.sub(" ", text)
     text = LONG_HASH_TOKEN.sub(" [hash] ", text)
     text = BAD.sub("", text)
     text = REPEATS.sub(r"\1\1\1", text)

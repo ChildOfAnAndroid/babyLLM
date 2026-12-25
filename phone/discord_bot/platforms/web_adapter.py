@@ -24,7 +24,7 @@ from werkzeug.serving import make_server
 
 from ..context import create_platform_command_context
 from ..live_pressure import patch_cog_generation, pressure_snapshot, try_queue_generation
-from ..utils import to_british_english, embed_to_plain_text
+from ..utils import embed_to_plain_text
 from .base import PlatformAdapter, PlatformMessage
 
 
@@ -171,7 +171,7 @@ class WebAdapter(PlatformAdapter):
                 (line.strip() for line in text.splitlines() if line.strip()), ""
             )
             if first_line:
-                return to_british_english(first_line)
+                return first_line
         return ""
 
     def _build_live_command_registry(self):
@@ -292,6 +292,13 @@ class WebAdapter(PlatformAdapter):
 
                 return jsonify(state)
 
+        @self.app.get("/api/gradient_weather")
+        def gradient_weather():
+            if request.remote_addr not in {"127.0.0.1", "::1"} or request.headers.get("Origin") not in (None, "null", "http://127.0.0.1:4420"):
+                return jsonify(error="local only"), 403
+            from brain.gradient_weather import recent
+            return jsonify(recent())
+
         @self.app.get("/api/stream_art")
         def stream_art():
             """Loopback stream telemetry and IDs of confirmed public model replies."""
@@ -304,7 +311,14 @@ class WebAdapter(PlatformAdapter):
             stages = getattr(twitch, "stream_reply_stages", None)
             voice = getattr(twitch, "stream_voice", None)
             tutor = getattr(self.bot, "tutor", None)
-            colour_input = getattr(tutor, "stream_colour", None)
+            expression = getattr(tutor, "colour_expression", None)
+            if expression:
+                prediction, shown, difference, avatar, tint = expression()
+            else:
+                prediction = getattr(tutor, "predicted_stream_rgb", None)
+                avatar = getattr(tutor, "_ext_col_cache", None)
+                tint = getattr(tutor, "stream_colour", lambda: None)()
+                shown = difference = None
             # Counts only, on the existing loopback telemetry route.
             count_chats = getattr(twitch, "chat_subscription_count", None)
             try:
@@ -343,9 +357,9 @@ class WebAdapter(PlatformAdapter):
                 ear_seconds=getattr(ear, "seconds", 0),
                 audio_stream_open=getattr(bus, "audio_stream", None) is not None,
                 planner_observation=getattr(getattr(self.bot, "autonomy", None), "last_observation", None),
-                predicted_rgb=getattr(tutor, "predicted_stream_rgb", None),
-                colour_leak=colour_input() if colour_input else None,
-                sprite_rgb=getattr(tutor, "_ext_col_cache", None),
+                colour_feedback_steps=getattr(model, "colour_feedback_steps", 0),
+                predicted_rgb=prediction, expressed_rgb=shown, expression_delta=difference,
+                colour_leak=tint, sprite_rgb=avatar,
                 visual_colour_active=bool(sight and sight.colour_shift() is not None),
                 generated_ids=list(ids.copy()) if ids is not None else [],
                 reply_stages=list(stages.copy()) if stages is not None else [],
@@ -492,8 +506,13 @@ class WebAdapter(PlatformAdapter):
             text = data.get("text") if isinstance(data, dict) else None
             if not isinstance(text, str) or not text.strip() or len(text) > 4096 or text.lstrip().startswith("!"):
                 return jsonify(status="invalid"), 400
-            author = "private_bridge"
-            if hasattr(self.bot, "has_explicit_web_opt_out") and self.bot.has_explicit_web_opt_out(author):
+            author = data.get("author", "visitor")
+            if not isinstance(author, str) or not author.isalpha() or len(author) > 32:
+                return jsonify(status="invalid"), 400
+            author = author.lower()
+            if hasattr(self.bot, "has_explicit_web_opt_out") and any(
+                self.bot.has_explicit_web_opt_out(name) for name in ("private_bridge", author)
+            ):
                 return jsonify(status="opted_out"), 403
             try:
                 reply = self._run_on_bot_loop(self._handle_web_chat_async(author=author, text=text.strip(), raw_data={}), timeout=185)
@@ -896,9 +915,7 @@ class WebAdapter(PlatformAdapter):
 
         if command_name:
             if not self.is_command_allowed(command_name):
-                return to_british_english(
-                    f"sorry! !{command_name} is too complex for web chat. try it on discord! :)"
-                )
+                return f"sorry! !{command_name} is too complex for web chat. try it on discord! :)"
             if not getattr(self.bot, "cog", None):
                 return "oops! command system is not ready yet"
 
@@ -912,7 +929,7 @@ class WebAdapter(PlatformAdapter):
                 else:
                     text_out = ""
 
-                text_out = to_british_english(text_out).strip()
+                text_out = text_out.strip()
                 if text_out:
                     outputs.append(text_out)
                 return None
@@ -934,9 +951,7 @@ class WebAdapter(PlatformAdapter):
                     command_name, "web"
                 )
                 if callback is None:
-                    return to_british_english(
-                        f"sorry! !{command_name} isn't available right now"
-                    )
+                    return f"sorry! !{command_name} isn't available right now"
 
                 arg_text = self.bot._extract_command_arg_text(text)
                 positional_args, keyword_args = self.bot._parse_command_arguments(
@@ -947,7 +962,7 @@ class WebAdapter(PlatformAdapter):
                 )
             except Exception as e:
                 print(f"[WebAdapter] Command error in '{command_name}': {e}")
-                return to_british_english(f"oops! something broke: {str(e)[:120]}")
+                return f"oops! something broke: {str(e)[:120]}"
 
             # Return compact plain text summary for web UI.
             if outputs:
@@ -991,7 +1006,7 @@ class WebAdapter(PlatformAdapter):
             else:
                 reply = "hi! :)"
 
-        return to_british_english(str(reply))
+        return str(reply)
 
     async def send_message(self, channel_id: str, content: str):
         """Web doesn't actively send messages"""

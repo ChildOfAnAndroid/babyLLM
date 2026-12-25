@@ -33,7 +33,7 @@ import pytz
 from discord.ext import commands
 
 from config import *
-from utils.text_rendering import render_token_text
+from utils.text_rendering import render_token_text, to_british_english
 from secret import *
 from textCleaningTool import *
 from utils.helpers import save_json_if_changed
@@ -65,8 +65,6 @@ from .utils import (
     getTimeRant,
     is_similar,
     killExcessTags,
-    normalise_embed_british_english,
-    to_british_english,
     split_markdown_message,
     send_chunks_ordered,
 )
@@ -109,7 +107,6 @@ TRAINING_EXPORT_METADATA_TRAILER_RE = re.compile(
     r"(?i)^\s*\d+\s*(?:\((?:rowid|guid|service|chat|attachments?)\)|-\s*(?:rowid|guid|service|chat|attachments?))\s*$"
 )
 TRAINING_ORPHAN_NUMERIC_ID_RE = re.compile(r"^\s*\d{6,10}\s*$")
-TRAINING_LONG_HTML_TAG_RE = re.compile(r"(?i)</?[a-z][^>\n]{0,2000}>")
 TRAINING_PHONE_LINE_RE = re.compile(r"^\s*\+\d[\d ()-]{6,}\d\s*$")
 TRAINING_PHONE_INLINE_RE = re.compile(r"(?<!\w)\+\d[\d ()-]{6,}\d(?!\w)")
 TRAINING_GARBLE_TOKEN_RE = re.compile(
@@ -1473,14 +1470,7 @@ class BABYBOT_DISCORD(commands.Bot):
     ):
         sent_message = None  # Variable to hold the message object we send/reply with
         try:
-            if embed is not None:
-                embed = normalise_embed_british_english(embed)
-            if isinstance(message_content, str):
-                message_content = to_british_english(message_content)
-            elif message_content is not None:
-                message_content = to_british_english(str(message_content))
-            else:
-                message_content = ""
+            message_content = "" if message_content is None else str(message_content)
 
             # Failsafe: reserved EOS token should never be user-visible in chat output.
             if (
@@ -1632,7 +1622,7 @@ class BABYBOT_DISCORD(commands.Bot):
             return None  # Return None on failure
 
     def _line_quality_score(self, text: str) -> float:
-        text_content = re.sub(r"^\s*([a-zA-Z0-9_]+):\s*", "", str(text or "")).strip()
+        text_content = re.sub(r"^\s*(?!\d+:)([a-zA-Z0-9_]+):\s*", "", str(text or "")).strip()
         if not text_content:
             return 0.0
         lower_content = text_content.lower()
@@ -1644,7 +1634,7 @@ class BABYBOT_DISCORD(commands.Bot):
             return 0.02
         if self._has_training_garble_token(text_content):
             return 0.02
-        if TRAINING_LONG_HTML_TAG_RE.search(text_content):
+        if MARKUP_TAG.search(text_content):
             return 0.02
         if self._looks_like_training_token_dump(text_content):
             return 0.02
@@ -1698,7 +1688,7 @@ class BABYBOT_DISCORD(commands.Bot):
         return not leftovers
 
     def _is_brief_conversational_line(self, text: str) -> bool:
-        text_content = re.sub(r"^\s*([a-zA-Z0-9_]+):\s*", "", str(text or "")).strip()
+        text_content = re.sub(r"^\s*(?!\d+:)([a-zA-Z0-9_]+):\s*", "", str(text or "")).strip()
         if not text_content or len(text_content) > 48:
             return False
         lower_content = text_content.lower()
@@ -1710,10 +1700,12 @@ class BABYBOT_DISCORD(commands.Bot):
             return False
         if self._has_training_garble_token(text_content):
             return False
-        if TRAINING_LONG_HTML_TAG_RE.search(text_content):
+        if MARKUP_TAG.search(text_content):
             return False
         if self._looks_like_training_token_dump(text_content):
             return False
+        if is_short_reply(text_content):
+            return True
         words = re.findall(r"[a-z0-9']+", lower_content)
         if not words or len(words) > 6:
             return False
@@ -1750,11 +1742,7 @@ class BABYBOT_DISCORD(commands.Bot):
             return False
         if line.startswith(self.command_prefix):
             return False
-        if (
-            HTMLISH_TAG.search(line)
-            or ANGLE_TAG.search(line)
-            or TRAINING_LONG_HTML_TAG_RE.search(line)
-        ):
+        if MARKUP_TAG.search(line):
             return False
         if TRAINING_DEBUG_TRACE_RE.search(lower):
             return False
@@ -1764,9 +1752,11 @@ class BABYBOT_DISCORD(commands.Bot):
             return False
         if re.search(r"(?i)\b(?:[a-z]{2,}\d+[a-z0-9]*|\d+[a-z]{2,}[a-z0-9]*)\b", lower):
             return False
-        if re.search(r"(?<!\w)(?:<-|->|<[^>\s]{0,16}>|`[^`\n]{0,40}`)(?!\w)", line):
+        if re.search(r"(?<!\w)(?:<-|->|`[^`\n]{0,40}`)(?!\w)", line):
             return False
-        if re.search(r"[<>{}\[\]|`~_]{2,}", line):
+        if is_short_reply(line):
+            return True
+        if re.search(r"[<>{}\[\]|`~_]{2,}", line.replace(">_<", " ")):
             return False
         if re.search(r"\b(\w{2,})(?:\s+\1){3,}\b", lower):
             return False
@@ -2052,6 +2042,11 @@ class BABYBOT_DISCORD(commands.Bot):
         equation_threshold: float = 0.98,
     ) -> tuple[float, int]:
         text_is_equation = self._is_equation_like(text)
+        # A shared author prefix can make "1" and "2" look almost identical.
+        # Keep the repeat penalty for exact repeats of a short response.
+        if len(text) <= 100 and is_short_reply(self._strip_training_speaker_prefix(text)):
+            hits = sum(old == text for old in recent_lines)
+            return float(bool(hits)), hits
         max_similarity = 0.0
         similar_hits = 0
         for old_line in recent_lines:
@@ -2187,7 +2182,7 @@ class BABYBOT_DISCORD(commands.Bot):
             line = str(raw_line or "").strip()
             if not line:
                 continue
-            line = re.sub(r"^\s*(?:>\s*)+", "", line).strip()
+            line = re.sub(r"^\s*(?:>(?![._-]<|:[()dp])\s*)+", "", line).strip()
             line = DISCORD_CUSTOM_EMOJI_RE.sub(
                 lambda m: f":{m.group(1).lower()}:", line
             )
@@ -2671,7 +2666,7 @@ class BABYBOT_DISCORD(commands.Bot):
             return True
         if self._is_training_progress_line(raw):
             return True
-        if re.fullmatch(r"[a-z0-9_ .()'\-]{1,48}:\s*", lower):
+        if re.fullmatch(r"[a-z0-9_ .()'\-]{1,48}:\s*", lower) and not is_short_reply(lower):
             return True
         if TRAINING_TRANSCRIPT_DROP_RE.match(raw):
             return True
@@ -2683,11 +2678,7 @@ class BABYBOT_DISCORD(commands.Bot):
             return True
         if TRAINING_PHONE_LINE_RE.match(raw):
             return True
-        if (
-            HTMLISH_TAG.search(raw)
-            or ANGLE_TAG.search(raw)
-            or TRAINING_LONG_HTML_TAG_RE.search(raw)
-        ):
+        if MARKUP_TAG.search(raw):
             return True
         if self._has_training_garble_token(raw):
             return True
@@ -2745,9 +2736,7 @@ class BABYBOT_DISCORD(commands.Bot):
             if not body:
                 return ""
             if (
-                HTMLISH_TAG.search(body)
-                or ANGLE_TAG.search(body)
-                or TRAINING_LONG_HTML_TAG_RE.search(body)
+                MARKUP_TAG.search(body)
                 or self._has_training_garble_token(body)
             ):
                 return ""
@@ -2761,7 +2750,7 @@ class BABYBOT_DISCORD(commands.Bot):
                 or self._is_training_metadata_line(body)
             ):
                 return ""
-            if speaker == self._charis_training_name():
+            if speaker == self._charis_training_name() and not is_short_reply(body):
                 return body
             return f"{speaker}: {body}"
 
@@ -2770,9 +2759,7 @@ class BABYBOT_DISCORD(commands.Bot):
             if not body or not tag or tag in TRAINING_METADATA_LABELS:
                 return ""
             if (
-                HTMLISH_TAG.search(body)
-                or ANGLE_TAG.search(body)
-                or TRAINING_LONG_HTML_TAG_RE.search(body)
+                MARKUP_TAG.search(body)
                 or self._has_training_garble_token(body)
             ):
                 return ""
@@ -2786,7 +2773,7 @@ class BABYBOT_DISCORD(commands.Bot):
                 return body
             return f"{tag}: {body}"
 
-        if TRAINING_LONG_HTML_TAG_RE.search(raw) or self._has_training_garble_token(
+        if MARKUP_TAG.search(raw) or self._has_training_garble_token(
             raw
         ):
             return ""
@@ -2839,7 +2826,7 @@ class BABYBOT_DISCORD(commands.Bot):
             if not speaker or not body:
                 last_tagged_speaker = None
                 continue
-            if last_tagged_speaker and speaker == last_tagged_speaker:
+            if last_tagged_speaker and speaker == last_tagged_speaker and not is_short_reply(body):
                 collapsed_lines.append(body)
             else:
                 collapsed_lines.append(f"{speaker}: {body}")
@@ -2900,6 +2887,9 @@ class BABYBOT_DISCORD(commands.Bot):
         )
         if not text_to_add:
             return False
+        # Short turns must keep known authorship for the later consent check.
+        if speaker_hint and is_short_reply(text_to_add) and self._is_plausible_training_speaker_label(speaker_hint, text_to_add):
+            text_to_add = f"{speaker_hint.lower()}: {text_to_add}"
         recent_lines = list(self.buffer)[-30:]
         if not self._should_accept_line(
             text_to_add, recent_lines, for_training_buffer=False
@@ -6086,9 +6076,7 @@ class BABYBOT_DISCORD(commands.Bot):
             # Non-opted user @mentioned baby: tell them to opt in (DON'T record)
             try:
                 await message.reply(
-                    to_british_english(
-                        f"hey {author}! gotta opt in first with !bbyoptin if you want me to chat! commands still work tho ʕ·ᴥ·ʔ"
-                    )
+                    f"hey {author}! gotta opt in first with !bbyoptin if you want me to chat! commands still work tho ʕ·ᴥ·ʔ"
                 )
             except:
                 pass
@@ -7668,14 +7656,6 @@ class BABYBOT_DISCORD(commands.Bot):
 
                 if now - self.lastInteraction > self.idleTrainSeconds:
                     self.idles += 1
-                    stats_short = self.tutor.makeStatsPrompt(include_prefix=False)
-                    idle_seconds = int(self.idles * self.idleTrainSeconds)
-                    idle_templates = [
-                        "it's been {secs} seconds since anyone chatted with me. {stats}",
-                        "after {secs}s of silence, i'm still thinking... {stats}",
-                        "i've waited {secs} seconds for company. {stats}",
-                        "for {secs} seconds the world is quiet; here's how i'm doing: {stats}",
-                    ]
                     self.lastInteraction = time.time()
                     if len(self.buffer) >= self.N:
                         self._save_chat_buffer("IDLETRAINCHECKER")
@@ -7689,7 +7669,7 @@ class BABYBOT_DISCORD(commands.Bot):
                         if item["text"]:
                             await self.training_queue.put(item)
 
-                # opportunistic, stats-guided autonomous micro‑training
+                # Observe the idle state without feeding scripted thoughts back to Baby.
                 if hasattr(self, "autonomy") and self.autonomy:
                     autonomy_started = time.perf_counter()
                     await self.autonomy.maybe_act()
@@ -7959,6 +7939,11 @@ class BABYBOT_DISCORD(commands.Bot):
         can_retain = self.can_user_retain(author_id, platform=platform_msg.platform)
         can_train = self.can_user_train(author_id, platform=platform_msg.platform)
 
+        if can_retain and platform_msg.platform in ("web", "twitch"):
+            bus = getattr(getattr(self, "tutor", None), "sensory_bus", None)
+            if bus is not None:
+                bus.mark_interaction()
+
         if can_retain:
             adapter = self.platforms.get(platform_msg.platform)
             if adapter:
@@ -8050,7 +8035,6 @@ class BABYBOT_DISCORD(commands.Bot):
                             return
                         if quiet_stream and reply_budget["sent"] >= 1:
                             return
-                        text = to_british_english(text)
                         # Keep Twitch responses concise: long command dumps should move to Discord.
                         if reply_budget["sent"] >= 3:
                             if not reply_budget["notice_sent"]:

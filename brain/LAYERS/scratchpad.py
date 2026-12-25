@@ -2,8 +2,9 @@
 # --- ʕっʘ‿ʘʔ⊃ -*- babyllm -*- ⊂ʕʘ‿ʘ૮ʔ ---
 # SCRATCH PAD WORKING MEMORY // brain/LAYERS/scratchpad.py
 # v1.0
-# Ephemeral buffer for temporary reasoning before permanent memory storage
+# Working buffer for temporary reasoning before permanent memory storage
 
+import hashlib
 import math
 
 import torch
@@ -19,6 +20,19 @@ Scratch Pad Working Memory: Ephemeral reasoning space for multi-step thinking
 - Sits before Memory layer to separate ephemeral reasoning from permanent learning
 - Content-based retrieval with a learned mixture of chronological and addressed writes
 """
+
+
+def weather_gain(weight, periods, step, pixel):
+    """One phase per column pair. Equal key columns cancel before the dot product."""
+    angle = (2 * math.pi * step) / periods
+    if pixel is not None:
+        rgb = pixel.reshape(-1, 3)[-1].to(periods)
+        hue = rgb - rgb.roll(-1)
+        angle = angle + math.pi * hue.repeat((periods.numel() + 2) // 3)[:periods.numel()]
+    phase = angle.sin()
+    left, right = weight.chunk(2, dim=1)
+    response = torch.nn.functional.linear(phase, left - right)
+    return 1 + 0.005 * torch.cat((phase, -phase)) * response.tanh()
 
 
 def temporal_mix(query, pixel):
@@ -41,6 +55,8 @@ def write_slots(slots, value, weights, amount, mix):
 
 
 class SCRATCHPAD(nn.Module):
+    _version = 2
+
     def __init__(self, _counsellor, _device=modelDevice):
         super().__init__()
         self.counsellor = _counsellor
@@ -61,20 +77,18 @@ class SCRATCHPAD(nn.Module):
             self.bottleneck_dim, numNeurons, device=self.device
         )  # 512 → 10000
 
-        # Ephemeral buffer configuration (operates in bottleneck space)
+        # Working buffer configuration (operates in bottleneck space)
         self.num_slots = 256
         self.slot_dim = self.bottleneck_dim  # 512
 
-        # The scratch pad buffer (ephemeral - cleared between sessions)
+        # Save both tensors in the same atomic checkpoint as their controllers.
         self.register_buffer(
             "buffer",
             torch.zeros(self.num_slots, self.slot_dim, device=self.device),
-            persistent=False,
         )
         self.register_buffer(
             "slot_usage",
             torch.zeros(self.num_slots, device=self.device),
-            persistent=False,
         )
 
         # WRITE controller: decides WHAT to write and WHERE (in bottleneck space)
@@ -96,6 +110,12 @@ class SCRATCHPAD(nn.Module):
         self.read_key = nn.Linear(
             self.bottleneck_dim, self.bottleneck_dim, device=self.device
         )
+        # One tick per scratchpad visit, shared by lessons and chat. No new
+        # parameters, persistent buffers or changes to optimiser ordering.
+        self.register_buffer("periods", torch.logspace(
+            math.log10(4), math.log10(512), self.slot_dim // 2, device="cpu"
+        ).to(self.device), persistent=False)
+        self.visits = 0
         self.read_gate = nn.Linear(self.bottleneck_dim, 1, device=self.device)
 
         # ERASE controller (in bottleneck space)
@@ -144,41 +164,47 @@ class SCRATCHPAD(nn.Module):
                     if module.bias is not None:
                         module.bias.zero_()
 
-    def resetScratchpad(self):
-        """Clear ephemeral working state without changing learned controllers."""
-        with torch.no_grad():
-            self.buffer.zero_()
-            self.slot_usage.zero_()
-        self.stats = {}
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        destination[prefix + "visits"] = torch.tensor(self.visits, dtype=torch.int64)
 
-    def _load_from_state_dict(
-        self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ):
-        """Discard scratch contents saved by older checkpoints.
-
-        The controllers are learned model state; the scratch contents belong to
-        one runtime session.  Removing the legacy keys also keeps old
-        checkpoints loadable after making these buffers non-persistent.
-        """
-        state_dict.pop(prefix + "buffer", None)
-        state_dict.pop(prefix + "slot_usage", None)
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
-        self.resetScratchpad()
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        names = ("buffer", "slot_usage")
+        ticks = state_dict.pop(prefix + "visits", None)
+        legacy = local_metadata.get("version", 1) < 2
+        # Early checkpoints saved neither tensor. A weights-only load must
+        # never erase a working scratchpad. Pre-clock saves can have both.
+        absent = all(prefix + k not in state_dict for k in names)
+        if legacy and absent and ticks is None:
+            for k in names:
+                state_dict[prefix + k] = getattr(self, k)
+        else:
+            if ticks is None and not legacy:
+                raise ValueError("Missing scratchpad visit counter")
+            if ticks is not None and (not torch.is_tensor(ticks) or ticks.ndim != 0 or
+                                      ticks.dtype != torch.int64 or ticks.item() < 0):
+                raise ValueError("Invalid scratchpad visit counter")
+            for k in names:
+                v = state_dict.get(prefix + k)
+                expected = getattr(self, k)
+                if (not torch.is_tensor(v) or v.shape != expected.shape or
+                        v.dtype != expected.dtype or not torch.isfinite(v).all() or
+                        (k == "slot_usage" and (v < 0).any())):
+                    raise ValueError(f"Missing or invalid scratchpad {k}")
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
+        if not absent:
+            self.visits = int(ticks.item()) if ticks is not None else 0
+            self.stats = {}
+            receipt = hashlib.sha256()
+            for k in names:
+                restored = getattr(self, k).detach().cpu()
+                if not torch.equal(restored, state_dict[prefix + k].detach().cpu()):
+                    raise RuntimeError(f"Scratchpad restore mismatch for {k}")
+                receipt.update(restored.contiguous().numpy().tobytes())
+            print(f"[SCRATCHPAD] Restored {self.num_slots} slots and usage, "
+                  f"visits={self.visits}, sha256={receipt.hexdigest()}")
 
     @whocalled
     def forward(self, _input, pixel=None):
@@ -203,10 +229,11 @@ class SCRATCHPAD(nn.Module):
 
             batch_size, seq_len, neuron_dim = _input.shape
 
+            gain = weather_gain(self.read_key.weight, self.periods, self.visits + 1, pixel)
             # Project down to bottleneck space for efficient scratch pad operations
             _input_bottleneck = self.project_down(
                 _input
-            )  # (batch, seq, bottleneck_dim)
+            ) * gain  # (batch, seq, bottleneck_dim)
 
             # Take the last token as the "current thought" for memory operations
             current = _input_bottleneck[:, -1:, :]  # (batch, 1, bottleneck_dim)
@@ -214,7 +241,7 @@ class SCRATCHPAD(nn.Module):
             # === WRITE: Store current thought in scratch pad ===
             write_q = self.write_query(current)  # What are we writing about?
             write_k = self.write_key(current)  # Where should it go?
-            write_v = self.write_value(current)  # What should we store?
+            write_v = self.write_value(current) * gain  # What should we store?
             write_g = torch.sigmoid(self.write_gate(current))  # Should we write?
 
             # Content-based addressing: find similar slots
@@ -297,12 +324,15 @@ class SCRATCHPAD(nn.Module):
 
             # Project back up to neuron space (10k-dim)
             integrated = self.project_up(
-                integrated_bottleneck
+                integrated_bottleneck * gain
             )  # (batch, seq, numNeurons)
 
+            self.visits += 1
             # Collect stats (show actual effective gate strengths, not controller outputs)
             try:
                 with torch.no_grad():
+                    self.stats["SCRATCH_gain_peak"] = (gain - 1).abs().max().item()
+                    self.stats["SCRATCH_channel_spread"] = (slots - slots[:, :1]).abs().max().item()
                     # Actual gate strengths applied (what matters for learning)
                     self.stats["SCRATCH_write_strength"] = torch.sigmoid(
                         self.write_strength

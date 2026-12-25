@@ -60,6 +60,7 @@ class SensoryBus:
             "device_temp_c_delta": neutral,
         }
 
+        self.last_heard = self.last_seen = self.last_sample = None
         self.last_interaction_time = time.time()
         self._ema_initialized = False
         self._last_temp_c = None
@@ -295,6 +296,39 @@ class SensoryBus:
                 self.sight.pending = None
                 self.sight.status = "unavailable"
                 print("[sight] skipped:", exc)
+
+        heard = self.ear.capture if self.ear is not None and self.ear.pending is not None else None
+        seen = self.sight.capture if model.cached_sight is not None else None
+        model.cached_timing = self.sample_timing(heard, seen, time.monotonic(), model.cached_sensory)
+
+    def sample_timing(self, heard, seen, now, ref):
+        # Times belong to completed observations, never a worker still recording.
+        # A cached cue or a decision to stay closed doesn't refresh its timestamp.
+        previous, self.last_sample = self.last_sample, now
+        self.last_heard = heard or self.last_heard
+        self.last_seen = seen or self.last_seen
+        audio, image = self.last_heard, self.last_seen
+        if audio is None and image is None:
+            return None
+
+        if heard or seen:
+            def age(interval):
+                return f"{now - interval[1]:.3f}s" if interval else "none"
+            print(f"[sense timing] audio age={age(audio)} vision age={age(image)} "
+                  f"new audio={bool(heard)} new vision={bool(seen)}")
+
+        def seconds(t):
+            return math.asinh(t) / 10
+
+        def describe(interval, fresh):
+            if interval is None:
+                return (0.,) * 4
+            start, end = interval
+            return (1., float(fresh is not None), seconds(now - end), seconds(end - start))
+
+        gap = seconds(audio[1] - image[1]) if audio and image else 0.
+        elapsed = seconds(now - previous) if previous is not None else 0.
+        return ref.new_tensor((*describe(audio, heard), *describe(image, seen), gap, elapsed))
 
     def learn_senses(self, model):
         # Add the visual route to the fresh sound leaf before the ear

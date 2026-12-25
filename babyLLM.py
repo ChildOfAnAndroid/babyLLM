@@ -23,7 +23,7 @@ import torch.optim as optim
 from adan_pytorch import Adan
 
 # This might need some fixing when pulling the package!
-from brain.optimizer import BoundedRMS
+from brain.optimizer import SophiaG
 
 from brain.LAYERS.attention import GATED_MHA
 from brain.LAYERS.embed import EMBED
@@ -384,6 +384,7 @@ class BABYLLM(nn.Module):
         self.cached_sensory = None
         self.cached_music = None
         self.cached_sight = None
+        self.cached_timing = None
         self.sense_history = None
         self.window_gradients = {}
         self.cached_device_temp_c = None
@@ -489,8 +490,8 @@ class BABYLLM(nn.Module):
                 eps=1e-6,
                 weight_decay=0.05,
             )
-        elif optimizerName in ("BoundedRMS", "Sophia"):
-            self.optimizer = BoundedRMS(
+        elif optimizerName == "Sophia":
+            self.optimizer = SophiaG(
                 self.parameters(),
                 lr=learningRate,
                 betas=(0.965, 0.99),
@@ -866,30 +867,43 @@ class BABYLLM(nn.Module):
         if not enableTangling or (sound is None and sight is None):
             return
         ref = sound if sound is not None else sight
+        timing = getattr(self, "cached_timing", None)
         sample = torch.cat((
             sound.detach() if sound is not None and sound.requires_grad else ref.new_zeros(9),
             sight.detach() if sight is not None else ref.new_zeros(13),
+            timing.detach() if timing is not None else ref.new_zeros(10),
         )).unsqueeze(0)
         old = self.sense_history
         self.sense_history = sample if old is None else torch.cat((old[-31:], sample))
 
-    def _embed_senses(self, adjusted):
+    def _embed_senses(self, adjusted, pixel=None):
         # Keep all checkpoint shapes and existing sensory targets unchanged.
         # Give each acoustic feature a distinct, bounded +/- pair in the
         # hidden layer. The existing output projection learns their effects.
         music = getattr(self, "cached_music", None)
         sight = getattr(self, "cached_sight", None)
-        if music is None and sight is None:
+        colour = getattr(pixel, "colour_observation", None)
+        if music is None and sight is None and colour is None:
             return self.sensoryEmbed(adjusted)
         hidden = self.sensoryEmbed[1](self.sensoryEmbed[0](adjusted))
         cue = torch.zeros_like(hidden)
         history = getattr(self, "sense_history", None)
         past = (self.tangling.sensory_history(history)
                 if enableTangling and history is not None and len(history) >= 2 else None)
-        for offset, signal in ((0, music), (18, sight), (44, past)):
+        # Preserve the original 88 cue positions. Give the existing trainable
+        # projection separate columns for current and tangled observation times.
+        timing = getattr(self, "cached_timing", None)
+        past_time = past[22:] if past is not None else None
+        for offset, signal in ((0, music), (18, sight), (44, past[:22] if past is not None else None),
+                               (88, timing), (108, past_time)):
             if signal is not None:
                 pairs = torch.cat((signal, -signal)).to(hidden)
                 cue = cue + torch.nn.functional.pad(pairs, (offset, hidden.size(-1) - offset - pairs.numel()))
+        if colour is not None:
+            # Existing projection columns after the timing cues learn the
+            # prediction, expression, signed change and saved avatar separately.
+            cue[..., 128:140] = hidden.new_tensor(colour)
+            self.colour_feedback_steps = getattr(self, "colour_feedback_steps", 0) + 1
         return self.sensoryEmbed[2](hidden + 0.1 * cue)
 
     def _sensory_nudge(self, vector, index: int, max_pct: float = 0.02) -> float:
@@ -1031,7 +1045,7 @@ class BABYLLM(nn.Module):
                     sensory_adjusted = (
                         sensory_vector * sensory_scale_used
                     ) + sensory_bias_used
-                    sensory_embed = self._embed_senses(sensory_adjusted)
+                    sensory_embed = self._embed_senses(sensory_adjusted, None if skipPixels else _pixel)
                     sensory_embed = self.sensoryEmbed_norm(
                         sensory_embed
                     )  # Normalize before gating (matches SCRATCHPAD)
@@ -1490,11 +1504,13 @@ class BABYLLM(nn.Module):
         _training=False,
         _token_loss_weight=1.0,
         _feedback_signal=None,
+        _observe_terms=None,
     ):
         with self.counsellor.infodump("computeLoss") as ʕっʘ‿ʘʔっ:
             self.perfectTokens = _perfectTokens
             self.totalAvgAbsDelta = _totalAvgAbsDelta
             self.learningRateGOAL = _learningRateGOAL
+            self.has_pixel_prediction = False
             if skipComputeLoss:
                 if debugPrints:
                     ʕっʘ‿ʘʔっ("skipping loss!")
@@ -1537,7 +1553,7 @@ class BABYLLM(nn.Module):
             debug_print(f"{self.lastLossBaby:0.1f}", end=", ")  # take delta
 
             # regulate the learned LR, temperature, repetition penalty (etc) towards target values
-            lrSoftClamp = 0.0015 * (self.logLR - math.log(learningRateGOAL)).pow(2)
+            lrSoftClamp = 0.0015 * (self.logLR - math.log(self.learningRateGOAL)).pow(2)
             # lrSoftClamp = (self.totalAvgAbsDelta ** 1.5) * (self.logLR - math.log(self.learningRateGOAL)).pow(2)
             tempSoftClamp = (loss_value * temperatureSoftClampStrength) * (
                 self.logTemp - math.log(temperatureGOAL)
@@ -1691,6 +1707,7 @@ class BABYLLM(nn.Module):
                     debug_print("Using base pixel prediction (no synesthesia)")
 
                 self.predPixel = predictedRGB
+                self.has_pixel_prediction = True
                 rgbLoss = F.mse_loss(self.predPixel, self.nextPixelTarget)
                 # Weight pixel loss safely; avoid 0/0 when both rgbLoss and loss are ~0
                 eps = 1e-8
@@ -1855,6 +1872,18 @@ class BABYLLM(nn.Module):
                 )
                 FINALloss = torch.tensor(10.0, device=self.device, requires_grad=True)
 
+            if _observe_terms is not None and FINALloss.grad_fn is not None:
+                factor = weight if _token_loss_weight is not None and _token_loss_weight != 1.0 else 1.
+                _observe_terms.update(Language=language_ce_loss * factor,
+                    Auxiliary=AUXloss * factor, Temperature=tempSoftClamp,
+                    Penalty=repetitionPenaltySoftClamp)
+                if soft_sample is not None:
+                    _observe_terms["Repetition"] = repLoss
+                if self.has_pixel_prediction:
+                    _observe_terms["Pixel"] = self.PIXELloss * .5
+                    _observe_terms["RGB error"] = rgbLoss
+                if "sensory_loss_scaled" in locals():
+                    _observe_terms["Sensory"] = sensory_loss_scaled
             return FINALloss
 
     """backpropagation and optimization, computes gradients of the loss and uses the optimizer to update the models weights"""
@@ -2165,6 +2194,13 @@ class BABYLLM(nn.Module):
             tracked = {"short": inn.logWindowSizes_short, "tangling": self.tangling.logWindowSizes,
                        "fraction": self.tangling.windowFractionality}
             before = {k: p.detach().clone() for k, p in tracked.items()}
+            observer = getattr(self, "_step_observation", None)
+            if observer is not None:
+                try:
+                    observer.capture(self)
+                except Exception as exc:
+                    self._step_observation = None
+                    print("[gradient weather] capture skipped", exc)
             self.optimizer.step()
             changes = [p.detach() - before[k] for k, p in tracked.items()]
             deltas = torch.cat(changes).cpu().split([x.numel() for x in changes])
@@ -2719,7 +2755,7 @@ class BABYLLM(nn.Module):
                     ],
                 ),
             ),
-            (self.scratchpad, self._trace_snapshot_module_state(self.scratchpad, buffer_names=["buffer", "slot_usage"])),
+            (self.scratchpad, self._trace_snapshot_module_state(self.scratchpad, buffer_names=["buffer", "slot_usage"], attr_names=["visits"])),
             (self.tangling, self._trace_snapshot_module_state(self.tangling, attr_names=["current_stage", "floatWindowSizes_used", "windowTensor_used"])),
             (self.logits, self._trace_snapshot_module_state(self.logits)),
         ]
@@ -2892,6 +2928,7 @@ class BABYLLM(nn.Module):
                 scratchpad_snapshot = self._trace_snapshot_module_state(
                     self.scratchpad,
                     buffer_names=["buffer", "slot_usage"],
+                    attr_names=["visits"],
                 )
                 tangling_snapshot = self._trace_snapshot_module_state(
                     self.tangling,
@@ -2928,7 +2965,7 @@ class BABYLLM(nn.Module):
                         sensory_adjusted = (
                             sensory_vector * sensory_scale_used
                         ) + sensory_bias_used
-                        sensory_embed = self._embed_senses(sensory_adjusted)
+                        sensory_embed = self._embed_senses(sensory_adjusted, None if skipPixels else _pixel)
                         sensory_embed = self.sensoryEmbed_norm(sensory_embed)
                         sensory_embed = torch.tanh(sensory_embed) * 10.0
                         gate = torch.sigmoid(self.sensory_gate)
@@ -3633,6 +3670,8 @@ class BABYLLM(nn.Module):
                 return False
             # Also check memory buffers (these are not nn.Parameter so named_parameters() misses them)
             mem_bufs = {
+                "scratchpad.buffer": self.scratchpad.buffer,
+                "scratchpad.slot_usage": self.scratchpad.slot_usage,
                 "memory.shortTermMemory": self.memory.shortTermMemory,
                 "memory.longTermMemory": self.memory.longTermMemory,
                 "memory2.shortTermMemory": self.memory2.shortTermMemory,
@@ -3960,7 +3999,7 @@ class BABYLLM(nn.Module):
                 for k, v in state.items():
                     if isinstance(v, torch.Tensor):
                         state[k] = v.to(self.device)
-            print(f"optimizer restored from {optimPath}")
+            print(f"{type(self.optimizer).__name__} restored from {optimPath} ({len(self.optimizer.state)} parameter states)")
         except Exception as e:
             print(f"failed to load optimizer: {e}")
             raise RuntimeError(

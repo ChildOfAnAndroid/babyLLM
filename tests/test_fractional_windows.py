@@ -35,9 +35,9 @@ def test_history_retains_no_old_graph():
     for i in range(50):
         model.cached_sight = torch.full((13,), float(i), requires_grad=True)
         BABYLLM.remember_senses(model)
-    assert model.sense_history.shape == (32,22)
+    assert model.sense_history.shape == (32,32)
     assert not model.sense_history.requires_grad
-    assert model.sense_history[0,-1] == 18
+    assert model.sense_history[0,21] == 18
     assert not model.sense_history[:,:9].any()
 
 
@@ -70,3 +70,38 @@ def test_window_report_distinguishes_tiny_zero_and_missing_gradients(device):
     report = window_gradient_norms(dict(tiny=tiny, zero=zero, missing=missing))
     assert report == {"tiny": pytest.approx(5e-21, abs=1e-27), "zero": 0.0}
     assert window_gradient_norms({"missing": missing}) == {}
+
+
+def test_capture_time_survives_late_delivery_and_tangling(monkeypatch):
+    from torch import nn
+    import babyLLM
+    from brain.LAYERS.tangling import MINI_INN_TANGLING
+    monkeypatch.setattr(babyLLM, "enableTangling", True)
+    bus = SensoryBus()
+    x = torch.zeros(9)
+    assert bus.sample_timing(None, None, 1., x) is None
+    bus.sample_timing(None, (6., 6.), 7., x)
+    # Audio was heard before the picture, but arrived a lesson later.
+    late = bus.sample_timing((2., 4.), None, 10., x)
+    assert late[1] == 1 and late[5] == 0 and late[8] < 0
+    assert late[2] > late[6] and late[3] > 0
+    stale = bus.sample_timing(None, None, 14., x)
+    assert stale[1] == stale[5] == 0 and stale[2] > late[2]
+    assert stale[8] == late[8] and stale[9] > late[9]
+    recent = bus.sample_timing((12., 14.), None, 15., x)
+    assert recent[8] > 0
+    layer = nn.Sequential(nn.Linear(9,128), nn.Tanh(), nn.Linear(128,16))
+    model = SimpleNamespace(cached_music=torch.ones(9), cached_sight=torch.ones(13),
+        sense_history=None, sensoryEmbed=layer, tangling=MINI_INN_TANGLING(None, 269, _device="cpu"),
+        cached_timing=late)
+    first = BABYLLM._embed_senses(model, x)
+    BABYLLM.remember_senses(model)
+    model.cached_timing = stale
+    assert not torch.equal(first, BABYLLM._embed_senses(model, x))
+    BABYLLM.remember_senses(model)
+    torch.testing.assert_close(model.sense_history[0,22:], late)
+    BABYLLM._embed_senses(model, x).sum().backward()
+    assert layer[2].weight.grad[:,88:108].abs().sum() > 0
+    assert layer[2].weight.grad[:,108:].abs().sum() > 0
+    assert model.tangling.embed_cerebellum.grad.abs().sum() > 0
+    bus.cleanup()

@@ -8,7 +8,7 @@ import time
 import torch
 from torch import nn
 
-from brain.optimizer import BoundedRMS
+from brain.optimizer import SophiaG
 
 
 class Ear(nn.Module):
@@ -39,7 +39,7 @@ class SenseLearner:
     def __init__(self, path, net):
         self.path = Path(path)
         self.net = net.cpu()
-        self.optim = BoundedRMS(self.net.parameters(), lr=.0003, betas=(.9, .999), weight_decay=0.)
+        self.optim = SophiaG(self.net.parameters(), lr=.0003, betas=(.9, .999), weight_decay=0.)
         self.updates = self.filter_updates = self.switch_updates = 0
         self.status = "ready"
         self.pending = None
@@ -47,7 +47,7 @@ class SenseLearner:
         if self.path.exists() or marker.exists():
             saved = torch.load(self.path, map_location="cpu", weights_only=True)
             self.net.load_state_dict(saved["net"], strict=True)
-            # Adam and BoundedRMS both accumulate raw squared gradients.
+            # Adam and SophiaG both accumulate raw squared gradients.
             # Keep the existing betas, counters and tensors, including inactive filters.
             optim = saved["optim"]
             for state in optim["state"].values():
@@ -58,7 +58,7 @@ class SenseLearner:
                 original = saved["net"][name]
                 if value.dtype != original.dtype or not torch.equal(value, original):
                     raise RuntimeError(f"Failed to preserve {self.path.suffix} parameter {name}")
-            print(f"[{self.path.suffix}] BoundedRMS restored, {len(saved['net'])} tensors verified")
+            print(f"[{self.path.suffix}] SophiaG restored, {len(saved['net'])} tensors verified")
             self.updates, self.filter_updates, self.switch_updates = saved["counts"]
         else:
             self.save()
@@ -98,11 +98,13 @@ class Listening(SenseLearner):
         self.stop = threading.Event()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bby-ear")
         self.future = self.pending = None
+        self.capture = None
         self.next_check = 0.
 
     def observe(self, bus, context):
         state = self.net.context(context).tanh().view(1, 1, -1)
         decisions = []
+        start = end = None
         self.seconds = 0
         try:
             for _ in range(6):
@@ -124,6 +126,9 @@ class Listening(SenseLearner):
                     block = bus.audio_stream.read(bus.audio_frames_per_buffer, exception_on_overflow=False)
                     if len(block) != bus.audio_frames_per_buffer * 2:
                         raise OSError("Incomplete audio")
+                    end = time.monotonic()
+                    if start is None:
+                        start = end - bus.audio_frames_per_buffer / bus.audio_sample_rate
                     pcm.extend(block)
                 heard = self.net.hear(pcm, state)
                 state = state + gate * (heard - state)
@@ -131,7 +136,8 @@ class Listening(SenseLearner):
             self.status = "finished" if self.seconds else "declined"
             # The action is itself perceivable, even when he leaves the mic off.
             signal = self.net.out(state.flatten()).tanh() * decisions[0]
-            return torch.cat((signal, torch.stack(decisions).mean(0)))
+            interval = (start, end) if start is not None else None
+            return torch.cat((signal, torch.stack(decisions).mean(0))), interval
         finally:
             bus._close_audio_stream()
 
@@ -142,8 +148,9 @@ class Listening(SenseLearner):
                 return None
             future, self.future = self.future, None
             self.next_check = time.monotonic() + (60 if self.seconds else 15)
-            self.pending = future.result()
-            if self.pending is not None:
+            result = future.result()
+            if result is not None and not self.mute.exists():
+                self.pending, self.capture = result
                 return self.pending.detach().to(sensory.device).requires_grad_()
         elif time.monotonic() >= self.next_check and not self.mute.exists():
             colour = torch.tensor(rgb if rgb is not None else (128,)*3, dtype=torch.float32) / 255

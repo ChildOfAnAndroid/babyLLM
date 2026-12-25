@@ -13,8 +13,6 @@ from datetime import datetime
 import pytz
 import regex
 
-from utils.text_rendering import to_british_english
-
 try:
     from discord.utils import escape_markdown as _escape_markdown
 except Exception:  # pragma: no cover - fallback when discord isn't available
@@ -51,62 +49,6 @@ def escape_markdown(text: str) -> str:
     """
 
     return _escape_markdown(text)
-
-
-def normalise_embed_british_english(embed):
-    """Apply British spelling normalisation to common embed text fields in place."""
-    if embed is None:
-        return embed
-
-    try:
-        title = getattr(embed, "title", None)
-        if isinstance(title, str) and title:
-            embed.title = to_british_english(title)
-    except Exception:
-        pass
-
-    try:
-        description = getattr(embed, "description", None)
-        if isinstance(description, str) and description:
-            embed.description = to_british_english(description)
-    except Exception:
-        pass
-
-    try:
-        footer = getattr(embed, "footer", None)
-        footer_text = getattr(footer, "text", None)
-        if isinstance(footer_text, str) and footer_text:
-            embed.set_footer(
-                text=to_british_english(footer_text),
-                icon_url=getattr(footer, "icon_url", None),
-            )
-    except Exception:
-        pass
-
-    try:
-        author = getattr(embed, "author", None)
-        author_name = getattr(author, "name", None)
-        if isinstance(author_name, str) and author_name:
-            embed.set_author(
-                name=to_british_english(author_name),
-                url=getattr(author, "url", None),
-                icon_url=getattr(author, "icon_url", None),
-            )
-    except Exception:
-        pass
-
-    try:
-        for i, field in enumerate(list(getattr(embed, "fields", []))):
-            field_name = to_british_english(str(getattr(field, "name", "")))
-            field_value = to_british_english(str(getattr(field, "value", "")))
-            field_inline = bool(getattr(field, "inline", False))
-            embed.set_field_at(
-                i, name=field_name, value=field_value, inline=field_inline
-            )
-    except Exception:
-        pass
-
-    return embed
 
 
 def is_similar(a, b, threshold=0.8, max_chars=400, max_length_delta=0.45):

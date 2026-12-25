@@ -26,6 +26,7 @@ class Sight(SenseLearner):
         super().__init__(path, Retina())
         self.mute = self.path.with_name("camera.off")
         self.next_check = 0.
+        self.capture = None
         self.frames = 0
         self.previous = torch.zeros(32)
         self._colour_change = None
@@ -39,6 +40,7 @@ class Sight(SenseLearner):
         return tuple(.05 * remaining * c for c in change) if remaining else None
 
     def observe(self, camera, model, rgb, body):
+        self.capture = None
         sensory = model.cached_sensory
         sound = getattr(model, "cached_music", None)
         colour = torch.tensor(rgb if rgb is not None else (128,)*3, dtype=torch.float32) / 255
@@ -68,6 +70,8 @@ class Sight(SenseLearner):
                     if frame is None:
                         self.status = "unavailable"
                         break
+                    when = time.monotonic()
+                    self.capture = (self.capture[0] if self.capture else when, when)
                     pixels = torch.from_numpy(frame).permute(2, 0, 1).float().unsqueeze(0) / 255
                     seen = self.net.memory(self.net.filters(pixels)[0], state)
                     state = state + gate * (seen - state)

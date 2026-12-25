@@ -43,9 +43,34 @@ def test_private_chat_uses_babys_existing_message_and_generation_paths(monkeypat
         async def handle_platform_message(self, message):
             messages.append((message.platform, message.author_id, message.content))
     async def enqueue(bot, request):
-        await request[3]((None, 'bby thought'))
+        await request[3]((None, 'my favorite color is gray'))
     monkeypatch.setattr(web_adapter, 'try_queue_generation', enqueue)
     adapter = WebAdapter(Bot())
     result = asyncio.run(adapter._handle_web_chat_async(author='private_bridge', text='hello', raw_data={}))
     assert messages == [('web', 'private_bridge', 'hello')]
-    assert result == 'bby thought'
+    assert result == 'my favorite color is gray'
+
+
+def test_visitor_name_reaches_chat_and_respects_opt_out(tmp_path,monkeypatch):
+    import asyncio
+    from tools.visits import visitor_name
+    token=tmp_path/'key'
+    token.write_text('b'*64)
+    token.chmod(0o600)
+    monkeypatch.setenv('BBY_PRIVATE_CHAT_TOKEN_FILE',str(token))
+    blocked=set()
+    adapter=WebAdapter(SimpleNamespace(has_explicit_web_opt_out=blocked.__contains__))
+    async def chat(author,text,raw_data):
+        return [author,text]
+    monkeypatch.setattr(adapter,'_handle_web_chat_async',chat)
+    monkeypatch.setattr(adapter,'_run_on_bot_loop',lambda coro,timeout:asyncio.run(coro))
+    client=adapter.app.test_client()
+    def send(name):
+        return client.post('/api/private/say',headers={'Authorization':'Bearer '+'b'*64},json={'text':'hello','author':name})
+    for model,name in [('qwen3.8-antislop:27b-q4_K_M','qwen'),('qwen3-coder:30b','qwen'),('gemma4:31b','gemma'),('Geepy','geepy'),('Charis','charis')]:
+        assert send(visitor_name(model)).json['reply']==[name,'hello']
+    assert send('a: b').status_code==400
+    for name in ('private_bridge','qwen'):
+        blocked.add(name)
+        assert send('Qwen').status_code==403
+        blocked.clear()

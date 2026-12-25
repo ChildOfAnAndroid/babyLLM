@@ -43,7 +43,13 @@ def test_control(tmp_path, case):
                 ear.future.result()
         else:
             ear.future.result()
-            cue = ear.poll(bus, torch.ones(9), None)
+            with patch("brain.LAYERS.music.time.monotonic", return_value=1e12):
+                cue = ear.poll(bus, torch.ones(9), None)
+            if case == "decline":
+                assert ear.capture is None
+            else:
+                start, end = ear.capture
+                assert start < end < 1e12
             cue.square().sum().add(cue.sum()).backward()
             ear.learn(cue)
             assert ear.switch_updates == 1

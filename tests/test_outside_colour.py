@@ -111,3 +111,80 @@ def test_discord_role_tint_respects_training_consent(tutor, can_train, colour, e
         asyncio.run(BABYBOT_DISCORD.on_message(bot, message))
     tint = tutor.stream_colour()
     assert (tint["rgb"] if tint else None) == expected
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["mps"] if torch.backends.mps.is_available() else []))
+def test_expression_feedback_is_delayed_shared_and_trainable(tutor, device):
+    from babyLLM import BABYLLM
+    from torch import nn
+    tutor.device = device
+    tutor._pixel_buf = torch.zeros(3, device=device)
+    base = tutor.getPixelForStep(3).cpu()
+    tutor.set_sprite_colour((0, 123, 255))
+    tutor.predicted_stream_rgb = (40, 80, 120)
+    lesson = tutor.getPixelForStep(3)
+    torch.testing.assert_close(lesson.cpu(), .75*base + .25*torch.tensor([40.,80.,120.])/255)
+    with patch("time.monotonic", return_value=10):
+        tutor.set_stream_colour((200, 40, 80), "discord")
+        chat = tutor.getPixelForStep(3, chat=True)
+        torch.testing.assert_close(chat.cpu(), .75*base + .25*torch.tensor([80.,70.,110.])/255)
+        assert chat.colour_observation == tuple(v/255 for v in
+            (40,80,120,80,70,110,40,-10,-10,0,123,255))
+        assert lesson.colour_observation[6:9] == (0,0,0)
+        assert tutor.colour_expression()[2] == (40,-10,-10)
+    with patch("time.monotonic", return_value=23):
+        tutor.set_sprite_colour((10, 20, 30))
+        other = tutor.getPixelForStep(3)
+        torch.testing.assert_close(other, lesson)
+        assert other.colour_observation != lesson.colour_observation
+    layer = nn.Sequential(nn.Linear(9,512), nn.Tanh(), nn.Linear(512,16)).to(device)
+    model = SimpleNamespace(sensoryEmbed=layer, cached_music=torch.ones(9,device=device,requires_grad=True))
+    x = torch.zeros(9,device=device)
+    diff = BABYLLM._embed_senses(model,x,chat) - BABYLLM._embed_senses(model,x)
+    diff.sum().backward()
+    torch.testing.assert_close(layer[2].weight.grad[0,128:140].cpu(),
+                               .1*torch.tensor(chat.colour_observation),atol=1e-6,rtol=1e-5)
+
+
+@pytest.mark.parametrize("sample", [False, True])
+def test_token_weather_tracks_target_and_current_prediction(tutor, tmp_path, monkeypatch, sample):
+    from contextlib import nullcontext
+    from school.staffroom import tutor as module
+
+    class EndProbe(Exception):
+        pass
+
+    monkeypatch.setattr(module, "babyStateFilePath", str(tmp_path / "state.json"))
+    monkeypatch.setattr(module, "scheduledSampling", sample)
+    monkeypatch.setattr(module, "trainingChunkSize", 3)
+    rolling = []
+    colours = []
+    def forward(ids, **kwargs):
+        rolling.append(kwargs["_arInputSeq"].tolist())
+        if len(rolling) == 3:
+            raise EndProbe
+        return torch.zeros(3), torch.tensor(1)
+
+    def compute(**kwargs):
+        model.predPixel = torch.tensor([len(rolling) / 4, .5, .75])
+        model.has_pixel_prediction = True
+        return torch.tensor(1.)
+
+    model = SimpleNamespace(optimizer=Mock(), prepare_stream_feedback=Mock(),
+        forward_and_sample=forward, computeLoss=compute, predPixel=torch.zeros(3),
+        pixelPupil=True, latestTokenEmbed=None, CEloss_used=1., AUXlossKL_used=0.,
+        AUXlossCos_used=0., repLoss_used=0., pixelLoss_used=0., sensoryLoss_used=0.,
+        take_stream_feedback_loss=lambda: None, cerebralLoad=0., dreamIntensity=0., memoryFlux=0.)
+    vars(tutor).update(model=model, counsellor=SimpleNamespace(infodump=lambda _: nullcontext()),
+        calligraphist=SimpleNamespace(S_renderTerminalText=str), numTokensPerStep=3,
+        _token_buffer=torch.zeros(3,dtype=torch.long), totalTries=1, stream_feedback_reader=None,
+        pixelNext=None, librarian=SimpleNamespace(indexToToken={1:"a"},tokenToIndex={}),
+        char1=".",char2=".",char3=".",stats={},scheduledSamplingRate=1.,
+        learningRateGOAL=.0005,perfectTokens=0,token_event_history=[],
+        _build_token_event=lambda *args, **kwargs: colours.append(args[3]))
+    with pytest.raises(EndProbe):
+        tutor.trainStep([1,1,1], [2,1,2], 0.)
+    assert rolling[1][-1] == (1 if sample else 2)
+    assert tutor.tokenLevelCorrect == [0.,1.]
+    assert colours == [(63,127,191),(127,127,191)]
+    assert tutor.predicted_stream_rgb == colours[-1]

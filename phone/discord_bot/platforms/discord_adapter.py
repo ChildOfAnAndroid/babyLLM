@@ -6,7 +6,7 @@
 
 import discord
 
-from ..utils import to_british_english, split_markdown_message, send_chunks_ordered
+from ..utils import split_markdown_message, send_chunks_ordered
 from .base import PlatformAdapter, PlatformMessage
 
 
@@ -33,7 +33,7 @@ class DiscordAdapter(PlatformAdapter):
         try:
             channel = self.bot.get_channel(int(channel_id))
             if channel:
-                text = to_british_english(str(content or ""))
+                text = str(content or "")
                 chunks = split_markdown_message(text)
                 if chunks:
                     async def _do_send(chks):
@@ -48,7 +48,7 @@ class DiscordAdapter(PlatformAdapter):
         try:
             discord_msg = message.raw_message
             if isinstance(discord_msg, discord.Message):
-                text = to_british_english(str(content or ""))
+                text = str(content or "")
                 chunks = split_markdown_message(text)
                 if chunks:
                     async def _do_reply(chks):

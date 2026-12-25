@@ -46,7 +46,6 @@ from .utils import (
     format_bby_amount,
     get_bby_now,
     howLongAgo,
-    normalise_embed_british_english,
     strSplitValueName,
     style_gain,
     style_loss,
@@ -5643,7 +5642,7 @@ decode_bpe_whitespace(decoded_generated_text)
             embed.set_footer(text=f"count base: {round(total_bot):,.0f} tokens")
 
         await ctx.send(
-            embed=normalise_embed_british_english(embed),
+            embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -6593,16 +6592,6 @@ decode_bpe_whitespace(decoded_generated_text)
 
         return f"{stripped}\n{baby_prefix_with_space}"
 
-    def _ensure_british_english_prompt_hint(self, prompt_text: str) -> str:
-        """Bias generation toward British spellings for outbound chat."""
-        if prompt_text is None:
-            prompt_text = ""
-
-        hint = "style note: use british english spellings (colour, favourite, authorised, analyse)."
-        if hint in prompt_text.lower():
-            return prompt_text
-        return f"{prompt_text.rstrip()}\n{hint}\n"
-
     async def _generate_and_reply(
         self, ctx: commands.Context, prompt_text: str, num_tokens_to_gen: int
     ):
@@ -6631,7 +6620,6 @@ decode_bpe_whitespace(decoded_generated_text)
 
         try:
             prompt_text = self._ensure_baby_prompt_suffix(prompt_text)
-            prompt_text = self._ensure_british_english_prompt_hint(prompt_text)
             num_tokens_to_gen = max(chat_reply_min_tokens, min(num_tokens_to_gen, 1999))
             print(
                 f"[_generate_and_reply] requesting {num_tokens_to_gen} tokens for generation."
