@@ -72,6 +72,8 @@ class Observation:
         self.limit = model.gradientClipMaxNorm
         self.top = [[name, round(norm, 6) if math.isfinite(norm) else str(norm)]
                     for name, norm in getattr(model, "last_grad_top", ())]
+        self.paths = {k: round(v, 6) if math.isfinite(v) else str(v)
+                      for k, v in getattr(model, "last_grad_norm_paths", {}).items()}
         opt = model.optimizer
         self.step = opt.completed_steps
         self.lr = opt.param_groups[0]['lr']
@@ -110,7 +112,7 @@ class Observation:
                     row['replay_error']=(base-old-change).double().norm().item()/length
             regions[k]=row
         record=dict(time=datetime.now(timezone.utc).isoformat(),step=self.step+1,rgb=self.rgb,
-                    pre=self.pre,post=self.post,limit=self.limit,lr=self.lr,top=self.top,regions=regions)
+                    pre=self.pre,post=self.post,limit=self.limit,lr=self.lr,top=self.top, paths=self.paths,regions=regions)
         line=json.dumps(record,allow_nan=False,separators=(',',':'))
         with (path or LOG).open('a') as f:
             f.write(line+'\n')

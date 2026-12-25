@@ -24,6 +24,7 @@ from adan_pytorch import Adan
 
 # This might need some fixing when pulling the package!
 from brain.optimizer import SophiaG
+from brain.clip_paths import clip_by_path
 
 from brain.LAYERS.attention import GATED_MHA
 from brain.LAYERS.embed import EMBED
@@ -2143,10 +2144,15 @@ class BABYLLM(nn.Module):
                         _stats = after_stats[f"embed.{_name}"]
                         print(f"EMBED PARAM GRAD {_name}: norm={_stats['norm']:.6f} max={telemetry['maxima'][f'embed.{_name}']:.6f} mean={_stats['abs_mean']:.6f} nonzero={_stats['nonzero']} numel={_stats['numel']}")
 
-            # Clip gradients BEFORE the lock to prevent NaNs
-            total_grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.parameters(), max_norm=clipValue.item()
+            # Clip gradients BEFORE the lock to prevent NaNs. The chronology
+            # path amplifies its gradient 30-50x, so it gets its own budget
+            # instead of setting the clip scale for the whole brain.
+            total_grad_norm, chronology_norm, rest_norm = clip_by_path(
+                self.named_parameters(), clipValue.item()
             )
+            self.last_grad_norm_paths = {
+                "chronology": chronology_norm.item(), "rest": rest_norm.item()
+            }
             self.gradientClipMaxNorm = clipValue.item()
             self.last_grad_norm_before_clip = total_grad_norm.item() if hasattr(total_grad_norm, "item") else float(total_grad_norm)
             # Name the largest pre-clip gradients (non-finite first) so spikes have a source.

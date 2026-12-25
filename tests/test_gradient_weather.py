@@ -46,7 +46,8 @@ def test_records_name_the_largest_gradients_even_when_not_finite(tmp_path):
     p = torch.nn.Parameter(torch.tensor([.1, .2]))
     model = SimpleNamespace(named_parameters=lambda: [("inputBlend", p)],
                             optimizer=SophiaG([p], .0005, (.965, .99), .05), gradientClipMaxNorm=1.,
-                            last_grad_top=[("scratchpad.read_query.weight", float("inf")), ("embed.weight", 2.5)])
+                            last_grad_top=[("scratchpad.read_query.weight", float("inf")), ("embed.weight", 2.5)],
+                            last_grad_norm_paths={"chronology": 955.21, "rest": float("nan")})
     loss = p.square().sum()
     obs = Observation(model, dict(Language=loss), None)
     loss.backward()
@@ -55,4 +56,6 @@ def test_records_name_the_largest_gradients_even_when_not_finite(tmp_path):
     obs.capture(model)
     model.optimizer.step()
     obs.finish(model, tmp_path / "weather")
-    assert recent(tmp_path / "weather")[0]["top"] == [["scratchpad.read_query.weight", "inf"], ["embed.weight", 2.5]]
+    record = recent(tmp_path / "weather")[0]
+    assert record["top"] == [["scratchpad.read_query.weight", "inf"], ["embed.weight", 2.5]]
+    assert record["paths"] == {"chronology": 955.21, "rest": "nan"}
