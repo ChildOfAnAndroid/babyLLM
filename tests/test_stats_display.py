@@ -63,3 +63,43 @@ def test_new_stats_land_in_a_named_section_not_misc():
                 "SCRATCH_read_temperature", "L_sens_logit_std", "B_selfVoiceTrust",
                 "7L_5_logitNorm_bias_norm", "3N_x_actOut_norm"):
         assert any(p.match(key) for p in patterns), key
+
+
+def section_of(key):
+    from school.staffroom.calligraphist import S_OUTPUT
+    out = S_OUTPUT.__new__(S_OUTPUT)
+    S_OUTPUT.__init__(out, _counsellor=None)
+    return next((label for label, p in out.statSections if p.match(key)), "TRAINING STATS")
+
+
+def test_stats_sit_with_their_own_kind():
+    assert section_of("B_charEmbed_W_norm") == "CHARACTER STATS"
+    assert section_of("B_blendPixel") == "CHARACTER STATS"
+    assert section_of("B_sensory_gate") == "SENSORY BUS STATS"
+    assert section_of("S_noise_delta") == "SENSORY BUS STATS"
+    assert section_of("L_sens_logit_absmax") == "SENSE HEAD STATS"
+    assert section_of("L_sensoryLoss") == "LOSS STATS"
+    assert section_of("logitMax") == "LOGIT STATS"
+    assert section_of("7B_x_FINALlogits_norm") == "LOGIT STATS"
+    assert section_of("B_gradClip") == "GRADIENT STATS"
+    assert section_of("G_window_long_log10") == "GRADIENT STATS"
+    assert section_of("B_temperature") == "BABYLLM STATS"
+    assert section_of("LR") == "TRAINING STATS"
+
+
+def test_columns_never_strand_a_heading():
+    from school.staffroom.calligraphist import pack_stat_columns
+    sizes = [3, 7, 2, 14, 5, 9, 1, 40, 6, 4, 11, 8]
+    blocks = [(f"S{i}", [f"S{i}.{j}" for j in range(n)]) for i, n in enumerate(sizes)]
+    columns = pack_stat_columns(blocks, 5, lambda label, cont: f"#{label}{'+' if cont else ''}", "")
+    assert len(columns) <= 5
+    seen = []
+    for column in columns:
+        assert column[0].startswith("#"), column[:2]       # every column opens with a heading
+        assert not column[-1].startswith("#")              # no heading at the foot
+        for i, cell in enumerate(column):
+            if cell.startswith("#"):
+                assert i == 0 or column[i - 1] == ""      # a gap before each heading
+            elif cell:
+                seen.append(cell)
+    assert seen == [c for _, cells in blocks for c in cells]  # nothing lost, order kept

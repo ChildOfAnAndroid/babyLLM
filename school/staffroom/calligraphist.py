@@ -16,6 +16,41 @@ from config import *
 from utils.text_rendering import render_token_text
 
 
+def pack_stat_columns(blocks, max_cols, header_of, blank):
+    """Lay (label, cells) sections into at most max_cols columns, shortest first.
+
+    A heading never sits alone at the foot of a column: a section moves to the
+    next column whole, or splits with at least two stats on each side and its
+    heading repeated (header_of(label, True)) where it continues.
+    """
+    total = sum(len(cells) + 2 for _, cells in blocks)
+    height = max(3, -(-total // max(1, max_cols)))
+    while True:
+        columns = [[]]
+        for label, cells in blocks:
+            cells, continued = list(cells), False
+            while True:
+                column = columns[-1]
+                gap = 1 if column else 0
+                room = height - len(column) - gap
+                if len(cells) + 1 <= room:
+                    column.extend([blank] * gap + [header_of(label, continued)] + cells)
+                    break
+                take = room - 1
+                if not column:
+                    take = max(1, height - 1)
+                elif take < 2 or len(cells) - take < 2:
+                    columns.append([])
+                    continue
+                column.extend([blank] * gap + [header_of(label, continued)] + cells[:take])
+                cells, continued = cells[take:], True
+                columns.append([])
+        columns = [c for c in columns if c]
+        if len(columns) <= max_cols:
+            return columns
+        height += 1
+
+
 class S_OUTPUT:
     def __init__(self, _counsellor):
         # self.counsellor = COUNSELLOR("S_OUTPUT", debug = debugPrints, durations = durationLogging)
@@ -219,8 +254,15 @@ class S_OUTPUT:
             ]
         )
 
+        # Order of the printout, following the signal: input, inner layers,
+        # output, then loss, gradients and training. First match wins, so the
+        # narrow B_/L_ groups come before the general ones. Lookaheads keep
+        # the shown name whole (B_charEmbed -> charEmbed, logitMax -> logitMax).
         self.statSections = [
             ("EMBED STATS", re.compile(r"1E_")),
+            ("CHARACTER STATS", re.compile(r"B_(?=char|blend)")),
+            ("SENSORY BUS STATS", re.compile(r"S_|B_(?=sensory_|temp_)")),
+            ("SENSE HEAD STATS", re.compile(r"L_(?=sens_logit|sensPupil)")),
             ("ATTENTION STATS", re.compile(r"2A_")),
             ("NEURON STATS", re.compile(r"3N_")),
             ("INTERNEURON STATS", re.compile(r"4INN_")),
@@ -230,14 +272,10 @@ class S_OUTPUT:
             ("SCRATCHPAD STATS", re.compile(r"SCRATCH_")),
             ("MEMORY STATS", re.compile(r"5M_memory_4M_")),
             ("MEMORY2 STATS", re.compile(r"6M_memory2_4M_")),
-            ("LOGIT STATS", re.compile(r"7L_")),
-            ("SENSORY BUS STATS", re.compile(r"S_")),
-            (
-                "BABYLLM STATS",
-                re.compile(r"([0-9]B_|B_)"),
-            ),  # <-- This now matches "B_" AND "7B_"
+            ("LOGIT STATS", re.compile(r"7L_|7B_|(?=logit)")),
+            ("BABYLLM STATS", re.compile(r"B_(?!grad)")),
             ("LOSS STATS", re.compile(r"L_")),
-            ("GRADIENT STATS", re.compile(r"G_")),
+            ("GRADIENT STATS", re.compile(r"G_|B_(?=grad)")),
         ]
 
         return
@@ -456,7 +494,7 @@ class S_OUTPUT:
             (label, grouped[label]) for label, _ in self.statSections if grouped[label]
         ]
         if misc:
-            ordered.append(("MISC", misc))
+            ordered.append(("TRAINING STATS", misc))
         return ordered
 
     @whocalled
@@ -696,10 +734,10 @@ class S_OUTPUT:
             # Group & format
             groupedStats = self.groupStatsBySection(avgStats)
 
-            # Build flat list with headers as entries
-            flatEntries = []
+            # Each section is one block of cells: its stats, then window weights.
+            blocks = []
             for sectionLabel, stats in groupedStats:
-                flatEntries.append((f"__HEADER__{sectionLabel}", None))
+                cells = []
                 for k, v in stats:
                     try:
                         numberStr = f"{v:>{statTopLen}.{decLen}f}"
@@ -713,40 +751,24 @@ class S_OUTPUT:
                             f"{self.S_apply('dim', f'ERR:{str(e)}')} "
                             f"{self.S_apply('dim', k)}"
                         )
-                    flatEntries.append((k, formatted))
+                    cells.append(pad_ansi(formatted, cellWidth))
+                blocks.append((sectionLabel, cells))
 
-            # Add window weights to grid if available
             if _INN_cerebellum_str:
-                flatEntries.append(("__HEADER__WINDOW WEIGHTS", None))
-                # Parse window weight lines
-                for line in _INN_cerebellum_str.strip().split("\n"):
-                    if line.strip():
-                        # Each line is already formatted, just add it
-                        flatEntries.append(
-                            ("window_weight", self.S_apply("dim", line.strip()))
-                        )
+                blocks.append((
+                    "WINDOW WEIGHTS",
+                    [pad_ansi(self.S_apply("dim", line.strip()), cellWidth)
+                     for line in _INN_cerebellum_str.strip().split("\n") if line.strip()],
+                ))
 
-            # Format each entry
-            formattedCells = []
-            for k, val in flatEntries:
-                if k.startswith("__HEADER__"):
-                    label = k.replace("__HEADER__", "")
-                    formattedCells.append(format_header(label))  # don’t pad header
-                else:
-                    formattedCells.append(pad_ansi(val, cellWidth))
-
-            # Pad to fill grid
-            while len(formattedCells) % maxCols != 0:
-                formattedCells.append(" " * cellWidth)
-
-            # Distribute vertically into columns
-            colHeight = len(formattedCells) // maxCols
-            columns = [
-                formattedCells[i * colHeight : (i + 1) * colHeight]
-                for i in range(maxCols)
-            ]
-
-            # Zip into rows
+            blank = " " * cellWidth
+            columns = pack_stat_columns(
+                blocks, maxCols,
+                lambda label, continued: format_header(f"{label} cont." if continued else label),
+                blank,
+            )
+            height = max(len(c) for c in columns) if columns else 0
+            columns = [c + [blank] * (height - len(c)) for c in columns]
             rows = list(zip(*columns))
 
             # Combine into grid
