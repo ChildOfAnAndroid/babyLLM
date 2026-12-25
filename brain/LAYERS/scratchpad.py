@@ -227,6 +227,16 @@ class SCRATCHPAD(nn.Module):
                           f"keeping their direction")
 
     @whocalled
+    def recall(self, question):
+        """Answer a question from outside the neurons, such as the chronology braid.
+
+        Reads the saved slots with his own read query, sharpness and gate, so
+        whoever asks shares his reading habits and teaches them in return.
+        """
+        q = self.read_query(question)
+        weights = torch.softmax(q @ self.buffer.t() / self.read_temperature.abs(), dim=-1)
+        return (weights @ self.buffer) * torch.sigmoid(self.read_gate(question))
+
     def forward(self, _input, pixel=None):
         """
         Process input through scratch pad working memory

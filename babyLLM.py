@@ -977,6 +977,7 @@ class BABYLLM(nn.Module):
         )
         position = torch.tanh(self.ar_throat(pos_embed[-length:]))
         braid = (temporal * position).mean(dim=0, keepdim=True)
+        braid = self._tangle_chronology(braid)
         neurons = self.ar_expand(braid)
         gated = neurons * torch.sigmoid(self.ar_neuron_gate[0])
         if sensory is not None:
@@ -988,6 +989,24 @@ class BABYLLM(nn.Module):
         self._ar_gated_neurons_last = gated.detach()
         # Each gate changes the gain of its corresponding active neuron.
         return torch.tanh(gated)
+
+    def _tangle_chronology(self, braid):
+        """Send the chronology through his working memory and his expected senses.
+
+        A plain mean gives every rolling token the same clear route back to
+        the byte table. Here the braid first asks the scratchpad a question,
+        then is shaped by the senses he expects from that chronology, so its
+        gradient is tangled with two parts that hardly learn. Both start near
+        identity: the read gate is mostly shut and a fresh sense head says 0.5.
+        """
+        thought = braid + self.scratchpad.recall(braid)
+        # ar_throat's transpose carries the thought back into embedding space.
+        felt = thought @ self.ar_throat.weight
+        felt = felt * torch.rsqrt(felt.pow(2).mean(-1, keepdim=True) + 1e-6)
+        expected = torch.sigmoid(self.sensoryPupil(felt))
+        self._ar_expected_senses_last = expected.detach()
+        lanes = torch.arange(thought.shape[-1], device=thought.device) % expected.shape[-1]
+        return thought * 2 * expected[..., lanes]
 
     @whocalled
     def forward(
