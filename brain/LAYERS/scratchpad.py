@@ -377,6 +377,7 @@ class SCRATCHPAD(nn.Module):
                         read_g.mean().item()
                     )  # Read has no separate strength param
                     self.stats["SCRATCH_temporal_mix"] = mix.mean().item()
+                    self.stats["SCRATCH_read_temperature"] = self.read_temperature.abs().item()
                     self.stats["SCRATCH_slot_spread"] = (slots[0] - slots[-1]).norm().item()
                     # Buffer stats
                     self.stats["SCRATCH_buffer_norm"] = self.buffer.norm().item()

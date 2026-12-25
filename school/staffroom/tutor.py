@@ -2597,6 +2597,10 @@ class TUTOR:
                         self.model.interneuronNetwork.INN_getStats()
                     )
                     self._merge_stats_dict(INN_stats)
+                    # The neurons inside the INN keep their own 3N_* stats.
+                    self._merge_stats_dict(
+                        dict(getattr(self.model.interneuronNetwork.neurons, "stats", {}) or {})
+                    )
                     self._merge_stats_dict(self.model.getBabyStats())
                     # Append MINI_INN_TANGLING cerebellum display.
                     if hasattr(self.model.tangling, "getMiniTangleCerebellumStr"):

@@ -225,7 +225,8 @@ class S_OUTPUT:
             ("NEURON STATS", re.compile(r"3N_")),
             ("INTERNEURON STATS", re.compile(r"4INN_")),
             ("ATTENTION2 STATS", re.compile(r"4A_1_")),
-            ("TANGLING STATS", re.compile(r"TANGLE_")),
+            ("TANGLING STATS", re.compile(r"(MINI_)?TANGLE_")),
+            ("CHRONOLOGY STATS", re.compile(r"AR_")),
             ("SCRATCHPAD STATS", re.compile(r"SCRATCH_")),
             ("MEMORY STATS", re.compile(r"5M_memory_4M_")),
             ("MEMORY2 STATS", re.compile(r"6M_memory2_4M_")),
@@ -236,6 +237,7 @@ class S_OUTPUT:
                 re.compile(r"([0-9]B_|B_)"),
             ),  # <-- This now matches "B_" AND "7B_"
             ("LOSS STATS", re.compile(r"L_")),
+            ("GRADIENT STATS", re.compile(r"G_")),
         ]
 
         return

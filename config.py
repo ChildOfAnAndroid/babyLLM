@@ -611,6 +611,68 @@ mostImportantStats += [
     "6M_memory2_4M_1_longDecay",
 ]
 
+# Stats each layer really records, under the names it writes them.
+mostImportantStats += [
+    # TANGLING (writes MINI_TANGLE_*; per-window values are in the cerebellum display)
+    "MINI_TANGLE_embed_gate",
+    "MINI_TANGLE_embed_norm",
+    "MINI_TANGLE_neuron_gate",
+    "MINI_TANGLE_neuron_norm",
+    "MINI_TANGLE_memory_gate",
+    "MINI_TANGLE_memory_norm",
+    # SCRATCHPAD
+    "SCRATCH_read_temperature",
+    "SCRATCH_retrieved_norm",
+    "SCRATCH_integrated_norm",
+    "SCRATCH_slot_usage_max",
+    "SCRATCH_slot_spread",
+    "SCRATCH_channel_spread",
+    "SCRATCH_temporal_mix",
+    "SCRATCH_gain_peak",
+    # CHRONOLOGY (rolling context, tangled with scratchpad reading and expected senses)
+    "AR_gate_mean",
+    "AR_gate_max",
+    "AR_braid_norm",
+    "AR_raw_neuron_norm",
+    "AR_gated_neuron_norm",
+    "AR_recall_norm",
+    "AR_expected_sense_mean",
+    "AR_expected_sense_min",
+    "AR_expected_sense_max",
+    # CHARACTERS
+    "B_charEmbed_OUT_norm",
+    "B_charEmbed_W_norm",
+    "B_charProj_W_norm",
+    "B_blendChar",
+    # SENSE HEAD (healthy logits roughly within +/-2)
+    "L_sens_logit_mean",
+    "L_sens_logit_std",
+    "L_sens_logit_absmax",
+    "L_sensPupil_w_norm",
+    "L_sensPupil_b_norm",
+    # LOGIT NORM LAYER and final logits (7L_x_final_norm is never recorded)
+    "7L_5_logitNorm_weight_norm",
+    "7L_5_logitNorm_weight_mean",
+    "7L_5_logitNorm_weight_std",
+    "7L_5_logitNorm_bias_norm",
+    "7L_5_logitNorm_bias_mean",
+    "7L_5_logitNorm_bias_std",
+    "7B_x_FINALlogits_norm",
+    # MEMORY2, VOICE, GRADIENT
+    "B_floatMemory2Length",
+    "B_selfVoiceTrust",
+    "B_gradNormPreClip",
+    # GRADIENT reaching each learned window set and the scratchpad gates
+    "G_window_long",
+    "G_window_short",
+    "G_window_tangling",
+    "G_window_tangling_fraction",
+    "G_window_write",
+    "G_window_erase",
+    "G_window_pixel",
+    "G_window_timing",
+]
+
 allRecordedOtherStats = ["l"]
 mostImportantStats += [
     "stepLoss",

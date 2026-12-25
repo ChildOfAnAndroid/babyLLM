@@ -999,7 +999,9 @@ class BABYLLM(nn.Module):
         gradient is tangled with two parts that hardly learn. Both start near
         identity: the read gate is mostly shut and a fresh sense head says 0.5.
         """
-        thought = braid + self.scratchpad.recall(braid)
+        recalled = self.scratchpad.recall(braid)
+        self._ar_recall_last = recalled.detach()
+        thought = braid + recalled
         # ar_throat's transpose carries the thought back into embedding space.
         felt = thought @ self.ar_throat.weight
         felt = felt * torch.rsqrt(felt.pow(2).mean(-1, keepdim=True) + 1e-6)
@@ -1353,6 +1355,17 @@ class BABYLLM(nn.Module):
                             self.forwardStats["AR_braid_norm"] = _ar_values[2]
                             self.forwardStats["AR_raw_neuron_norm"] = _ar_values[3]
                             self.forwardStats["AR_gated_neuron_norm"] = _ar_values[4]
+                            _recall = getattr(self, "_ar_recall_last", None)
+                            _senses = getattr(self, "_ar_expected_senses_last", None)
+                            if _recall is not None and _senses is not None:
+                                with torch.no_grad():
+                                    _tangle = torch.stack([_recall.norm(), _senses.mean(),
+                                                           _senses.min(), _senses.max()]).tolist()
+                                self.forwardStats["AR_recall_norm"] = _tangle[0]
+                                self.forwardStats["AR_expected_sense_mean"] = _tangle[1]
+                                self.forwardStats["AR_expected_sense_min"] = _tangle[2]
+                                self.forwardStats["AR_expected_sense_max"] = _tangle[3]
+                        self.forwardStats["B_selfVoiceTrust"] = float(self.last_computed_trust)
 
                         self.forwardStats["B_sensory_gate"] = self.sensory_gate_used
                         _fwd_stats = torch.stack(
@@ -2332,7 +2345,11 @@ class BABYLLM(nn.Module):
                     "L_sensPupil_w_norm":  self.sensoryPupil.weight.norm().item(),
                     "L_sensPupil_b_norm":  self.sensoryPupil.bias.norm().item() if self.sensoryPupil.bias is not None else 0.0,
                     "B_gradClip": self.gradientClipMaxNorm,
+                    "B_gradNormPreClip": self.last_grad_norm_before_clip,
                 }
+                # Gradient reaching each learned window set (and the scratchpad gates).
+                for _name, _norm in self.window_gradients.items():
+                    self.backwardStats[f"G_window_{_name}"] = _norm
                 if debugPrints:
                     ʕっʘ‿ʘʔっ("update self.stats with self.backwardStats")
                 self.stats.update(self.backwardStats)
