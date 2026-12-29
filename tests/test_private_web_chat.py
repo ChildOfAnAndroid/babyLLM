@@ -350,3 +350,15 @@ def test_private_discord_reply_respects_existing_private_optout(private_reply):
     response = f.client.post("/api/private/discord-reply", headers=f.headers, json=f.data)
     assert response.status_code == 403 and response.json["status"] == "opted_out"
     assert not f.calls["generations"] and not f.calls["replies"]
+
+
+def test_private_discord_reply_rechecks_optout_after_parent_refresh(private_reply):
+    f = private_reply
+    f.bot.has_explicit_web_opt_out = lambda author: (
+        author == "private_bridge" and len(f.calls["fetches"]) == 2
+    )
+    response = f.client.post("/api/private/discord-reply", headers=f.headers, json=f.data)
+    assert len(f.calls["generations"]) == 1
+    assert f.calls["fetches"] == [333, 333]
+    assert not f.calls["replies"]
+    assert response.status_code == 403 and response.json["status"] == "opted_out"

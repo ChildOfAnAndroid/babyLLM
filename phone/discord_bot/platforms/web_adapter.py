@@ -570,6 +570,8 @@ class WebAdapter(PlatformAdapter):
                     asyncio.wait_for(self._handle_private_discord_reply_async(data), timeout=180),
                     timeout=185,
                 )
+                if result.get("status") == "opted_out":
+                    return jsonify(result), 403
                 return jsonify(result), 200 if result.get("status") == "ok" else 503
             except concurrent.futures.TimeoutError:
                 # A send may already have reached Discord. The caller keeps its
@@ -1066,6 +1068,8 @@ class WebAdapter(PlatformAdapter):
             parent = await self._verified_private_parent(data)
         except Exception:
             return {"status": "not_sent", "reason": "parent_changed"}
+        if hasattr(self.bot, "has_explicit_web_opt_out") and self.bot.has_explicit_web_opt_out("private_bridge"):
+            return {"status": "opted_out"}
         try:
             sent = await parent.reply(reply.strip(), allowed_mentions=discord.AllowedMentions.none(),
                                       mention_author=False)
