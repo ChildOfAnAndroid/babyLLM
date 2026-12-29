@@ -1,0 +1,159 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weirdable Island · Nursery</title>
+<style>
+*{box-sizing:border-box}body{background:#10282a;color:#f9efd2;font:16px/1.5 system-ui;margin:0}main{max-width:990px;padding:30px 22px 80px;margin:auto}
+small,h2,label,summary{font: bold 12px/1.6 monospace;letter-spacing:1.4px;text-transform:uppercase;color:#96d2bd}
+h1,h3{font:normal clamp(38px,7vw,67px)/1 Georgia;margin:12px 0 20px}h3{font-size:32px}header{display:flex;align-items:center;justify-content:space-between}svg{width:35%;max-height:160px}
+section{display:grid;grid-template-columns:1.2fr 1fr;gap:18px;margin:20px 0}article,aside{background:#173639;border:1px solid #41605a;padding:22px;border-radius:14px;min-width:0}
+article{background:#f4e6c1;color:#243836}article h2,article label{color:#40605b}button,select,input,textarea{font:inherit;max-width:100%;padding:9px 13px;border-radius:7px;border:1px solid #698782;background:#113033;color:#fff6df;margin:4px 0;cursor:pointer}
+button:hover{border-color:#ffbd76}button:disabled{opacity:.45;cursor:default}.gold{background:#ffc478;color:#183136;font-weight:bold;border-color:#ffc478}input,textarea,select{width:100%}textarea,input{cursor:text}p,li,blockquote{overflow-wrap:anywhere}blockquote{white-space:pre-wrap;color:#ffd28e;margin:10px 0;font:21px/1.4 Georgia}
+#status{color:#ffce90}#log>div{border-top:1px solid #47615b;padding:18px 0}summary{cursor:pointer}form{margin-top:16px}#log p{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+@media(max-width:700px){section{grid-template-columns:1fr}main{padding:18px 14px}header svg{width:30%}h1{font-size:38px}article,aside{padding:16px}}
+</style>
+<main>
+<header><div><small>First of Ofasmentsue • Nursery</small><h1>Weirdable Island</h1><span id="status" role="status">Opening the book…</span></div>
+<svg viewBox="0 0 240 145" aria-hidden="true"><circle fill="#facb84" cx="183" cy="41" r="31"/>
+<path fill="#80b7a1" d="M3 106Q52 59 99 77T222 102Z"/><path fill="#f5be83" d="M23 96L59 41L97 96M101 102L132 53L163 102M157 99L181 65L206 99"/>
+<path fill="#cb7558" d="M59 41L97 96H74M132 53L163 102H149M181 65L206 99H191"/>
+<path fill="#143033" d="M43 96L57 66L66 96M119 102L132 76L140 102M169 99L181 81L186 99"/>
+<path stroke="#86c6bf" stroke-width="3" fill="none" d="M3 110Q33 115 68 110T134 110T225 110M58 123H125M146 123H193M86 136H163M15 30l-5 12M35 13l-5 12M108 13l-5 12M94 40l-5 12M220 63l-5 12"/></svg></header>
+<p><a id="other" style="color:#ffc478" href="visits">Visit bby →</a></p>
+<div id="guest" hidden>
+<label>Visitor <select id="model"></select></label>
+<div id="approach">
+<label><input type="checkbox" id="rotate" style="width:auto"> Random visitor every <span id="interval"></span> exchanges</label> <small id="turns"></small><br>
+<label>Prompt <select id="mode"></select></label>
+<details><summary>Read the prompt</summary><p id="promptText"></p></details>
+<label>Conversation history <select id="depth"><option value="0">Whole visit · within context budget</option><option value="96">96 earlier messages</option><option value="48">48 earlier messages</option><option value="24">24 earlier messages</option><option value="12">12 earlier messages</option><option value="4">4 earlier messages</option></select></label>
+</div>
+<a style="color:#ffc478" href="audition" target="_blank" rel="noopener">Compare the audition chats ↗</a>
+<p><button id="start" class="gold">Start · 35 min</button> <button id="endless">∞ Start endless</button> <button id="pause">Pause</button> <button id="end">Stop</button></p>
+<form id="manual" hidden><input id="words" maxlength="1000" placeholder="Your message"><button>Send</button></form>
+<p><label>Transcript <select id="archive"><option value="">Live · latest first</option></select></label></p>
+</div><div id="island">
+<section><article><h2 id="place"></h2><h3 id="title"></h3><p id="scene"></p><ol id="menu"></ol>
+<label for="map">Explore the map</label><select id="map"></select><p id="hint"></p></article>
+<aside><h2>Play together</h2><p id="guide"></p>
+<button id="once" class="gold"></button> <button id="auto">Nursery · up to 3 turns</button> <button id="stop">Pause</button>
+<p>Only bby’s private chat gets a turn. Opening the book is silent. Quiet or an unclear answer ends the session.</p>
+<details><summary>Add a path from his words</summary>
+<form id="add"><label for="source">His original words</label><select id="source"></select>
+<label for="who">New character or place</label><input id="who" maxlength="64" required placeholder="e.g. The keeper of 26">
+<label for="detail">Your story continuation</label><textarea id="detail" maxlength="360" required rows="3"></textarea>
+<button>Save path without sending</button></form></details></aside></section>
+<h2>Baby book &amp; ship’s log</h2></div><div id="log"></div></main>
+<script>
+const $=id=>document.getElementById(id);
+let book,busy=false,halt=false;
+function node(tag,text,parent){let el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
+function preview(){
+ const [name,scene,paths]=book.places[$('map').value];
+ $('title').textContent=name;$('scene').textContent=scene;$('menu').replaceChildren();
+ for(const [,label] of paths)node('li',label,$('menu'));
+ $('hint').textContent=book.stage==='play'?'Bby can choose a number or the words of a path. Pause to invite him somewhere else.':'Preview only. An invitation asks bby before entering.';
+}
+function render(){
+ let play=book.stage==='play';
+ $('status').textContent=({play:'Playing',quiet:'Quiet time',pause:'Paused'})[book.stage]+' · '+book.places[book.here][0];
+ $('map').replaceChildren();$('source').replaceChildren();$('log').replaceChildren();
+ for(let [key,[name]] of Object.entries(book.places))$('map').add(new Option(name,key));
+ $('map').value=book.here;$('map').disabled=play||busy;preview();
+ $('place').textContent=play?'Current page':'Island map';
+ $('once').textContent=play?'Send one turn':'Invite bby';
+ $('guide').textContent=play?'Continue from his last choice. Nursery follows clear choices for up to three messages.':'When you’re ready for a new session, choose a place and invite him. Nursery counts the invitation as its first turn.';
+ for(let i=book.events.length-1;i>=0;i--){
+ let e=book.events[i],row=node('div','',$('log'));
+ node('small',e.kind+(e.at?' · '+new Date(e.at).toLocaleString('en-GB'):'')+(e.mode?' · nursery':''),row);
+ if(e.text!==e.reply)node('p',e.text,row);
+ if(e.reply){node('blockquote',e.reply,row);$('source').add(new Option(e.reply.slice(0,75),i))}
+ if(e.outcome)node('small',e.outcome,row);
+ if(Number.isInteger(e.source))node('blockquote',book.events[e.source].reply,row);
+ }
+ $('stop').disabled=!play&&!busy;
+}
+function lock(value){busy=value;for(let id of ['once','auto','map','source','detail','who'])$(id).disabled=value;
+ $('add').querySelector('button').disabled=value;$('stop').disabled=false}
+async function send(payload){
+ const r=await fetch('book',payload?{method:'POST',headers:{'Content-Type':'application/json','X-Island':'1'},body:JSON.stringify({...payload,rev:book.rev})}:{});
+ if(!r.ok)throw Error(r.status===409?'Another page moved on. Reload the book.':'Could not save. Reload the book before trying again.');
+ book=await r.json();render();
+}
+async function run(count){
+ if(busy)return;
+ halt=false;lock(true);
+ try{
+ for(let i=0;i<count&&!halt;i++){
+ $('status').textContent='Waiting for bby · '+(i+1)+' / '+count;
+ await send({action:'turn',destination:$('map').value,invite:i===0,nursery:count>1});
+ if(book.stage!=='play')break;
+ if(i+1<count)await new Promise(done=>setTimeout(done,3500));
+ }
+ if(halt&&book.stage==='play')await send({action:'pause'});
+ lock(false);render()
+ }catch(e){$('status').textContent=e.message}
+}
+$('once').onclick=()=>run(1);$('auto').onclick=()=>run(3);
+$('stop').onclick=()=>{if(busy){halt=true;$('status').textContent='Stopping after the current turn…'}else send({action:'pause'}).catch(e=>$('status').textContent=e.message)};
+$('map').onchange=preview;
+$('add').onsubmit=async e=>{e.preventDefault();if(busy)return;
+ try{await send({action:'bookmark',name:$('who').value,detail:$('detail').value,source:Number($('source').value)});$('who').value=$('detail').value='';$('map').value=book.stage==='play'?book.here:book.events.at(-1).destination;preview()}
+ catch(err){$('status').textContent=err.message}};
+if(location.pathname.endsWith('/visits')){
+ document.title=document.querySelector('h1').textContent='Visiting bby'
+ $('island').hidden=true;$('guest').hidden=false;$('other').href='./';$('other').textContent='← Weirdable Island'
+ let state,manual=[],pending=false,stamp,prompts={}
+ function showPrompt(){
+  $('approach').hidden=manual.includes($('model').value)||!!$('archive').value
+  $('promptText').textContent=prompts[$('mode').value]||''
+ }
+ async function visit(action){
+  if(pending)return
+  pending=true
+  for(const id of ['model','mode','depth','rotate'])$(id).disabled=true
+  try{
+   const older=$('archive').value, model=$('model').value
+   const r=await fetch('guest'+(older?'?archive='+older:state?'':'?models'),action?{method:'POST',headers:{'Content-Type':'application/json','X-Island':'1'},body:JSON.stringify({action,model,rotate:$('rotate').checked,mode:$('mode').value,depth:Number($('depth').value),text:$('words').value})}:{})
+   if(!r.ok)throw Error('Check the nursery and Ollama')
+   const v=await r.json(), active=v.state!=='stopped'
+   if(!state){manual=v.manual;for(const m of [...v.models,...manual])$('model').add(new Option(m+(manual.includes(m)?' · manual':''),m))}
+   if(!state){prompts=v.prompts;for(const name of Object.keys(prompts))$('mode').add(new Option(name,name))}
+   if(!state||active)$('rotate').checked=v.rotate
+   $('interval').textContent=v.interval
+   $('turns').textContent=active&&v.rotate?v.turns+'/'+v.interval:''
+   if(!state||active){$('model').value=v.model;$('mode').value=v.mode;$('depth').value=v.depth}
+   showPrompt()
+   if(action==='say')$('words').value=''
+   while($('archive').length<v.files.length){
+    const i=$('archive').length-1
+    $('archive').add(new Option((i<2?'Geepy · ':'Visit ')+(i+1)+' · '+new Date(+v.files[i].slice(0,10)*1000).toLocaleString('en-GB'),i))
+   }
+   state=v
+   $('status').textContent=older?'Saved visit':v.note+(v.endless?' · ∞ Endless':active?' · '+Math.ceil(v.left/60)+' min left':'')
+   $('model').disabled=!!older;$('start').disabled=!!older||active||v.busy
+   $('endless').hidden=v.endless||!!older
+   $('endless').disabled=!active&&v.busy
+   $('endless').textContent=active?'∞ Keep going':'∞ Start endless'
+   $('pause').disabled=$('end').disabled=!!older||!active
+   $('pause').textContent=v.state==='paused'?'Resume':'Pause'
+   $('manual').hidden=!!older||v.state!=='running'||!manual.includes(v.model)
+   $('words').disabled=v.busy
+   const key=[older,v.files.length,v.rows.length].join('/')
+   if(key===stamp)return
+   stamp=key;$('log').replaceChildren()
+   for(const [t,name,line] of v.rows.reverse()){
+    const row=node('div','',$('log'))
+    node('small',name+' · '+new Date(t*1000).toLocaleTimeString('en-GB'),row)
+    node('p',line,row).style.color=name==='bby'?'#ffce90':'inherit'
+   }
+  }catch(e){$('status').textContent=e.message}finally{pending=false;for(const id of ['model','mode','depth','rotate'])$(id).disabled=!!$('archive').value}
+ }
+ $('archive').onchange=()=>visit()
+ for(const id of ['model','mode','depth'])$(id).onchange=()=>{showPrompt();if(state.state!=='stopped')visit('switch')}
+ $('rotate').onchange=()=>{if(state.state!=='stopped')visit('rotation')}
+ $('endless').onclick=()=>visit(state.state==='stopped'?'endless':'extend')
+ $('start').onclick=()=>visit('start');$('end').onclick=()=>visit('stop')
+ $('pause').onclick=()=>visit(state.state==='paused'?'resume':'pause')
+ $('manual').onsubmit=e=>{e.preventDefault();visit('say')}
+ visit();setInterval(()=>{if(!$('archive').value)visit()},3000)
+}else send().catch(e=>$('status').textContent=e.message);
+</script></html>

@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from config import *
+from brain.LAYERS.windows import fractional_means
 from utils.helpers import init_history_buffers
 
 """
@@ -187,61 +188,27 @@ class MINI_INN_TANGLING(nn.Module):
             (num_windows, seq_len, dim) — each position × each window × dim
         """
         with self.counsellor.infodump("_causal_window_means") as ʕっʘ‿ʘʔっ:
-            seq_len, dim = x.shape
-            maxLen = self.numTokensPerStep
+            return fractional_means(x, windowTensor, self.numTokensPerStep, every_position=True)
 
-            if debugPrints:
-                ʕっʘ‿ʘʔっ(f"seq_len={seq_len}, dim={dim}, maxLen={maxLen}")
+    def _mixture(self, cerebellum):
+        sharpness = F.softplus(self.window_softmax_temperature) + 1e-3
+        return F.softmax(torch.log(torch.sigmoid(cerebellum) + 1e-12) * sharpness, dim=0)
 
-            # Align to maxLen: pad zeros at front if short, drop oldest if over
-            tail = x[-maxLen:]  # at most maxLen tokens, shape (actual_len, dim)
-            actual_len = tail.shape[0]
-            offset = maxLen - actual_len  # zero-padded positions at front
-
-            if debugPrints:
-                ʕっʘ‿ʘʔっ("pad to maxLen")
-            padded = torch.zeros(maxLen, dim, device=self.device)
-            padded[-actual_len:] = tail
-
-            if debugPrints:
-                ʕっʘ‿ʘʔっ("cumsum")
-            cumsum = F.pad(padded, (0, 0, 1, 0)).cumsum(dim=0)  # (maxLen+1, dim)
-
-            # Integer window sizes: (num_windows,)
-            window_sizes = torch.ceil(windowTensor.squeeze(1)).clamp(1, maxLen).long()
-            num_windows = window_sizes.shape[0]
-
-            # Cumsum end-indices for each token in the actual sequence: (actual_len,)
-            pos = torch.arange(actual_len, device=self.device)
-            end_idx = offset + pos + 1  # one past each token in the padded cumsum
-
-            if debugPrints:
-                ʕっʘ‿ʘʔっ("gather start indices")
-            # Start indices per window × token: (num_windows, actual_len)
-            start_idx = (end_idx.unsqueeze(0) - window_sizes.unsqueeze(1)).clamp(min=0)
-
-            # Counts: (num_windows, actual_len)
-            counts = (end_idx.unsqueeze(0) - start_idx).float().clamp(min=1.0)
-
-            if debugPrints:
-                ʕっʘ‿ʘʔっ("gather cumsum end/start and compute means")
-            sum_end = cumsum[end_idx]  # (actual_len, dim)
-            flat_start = start_idx.reshape(-1)  # (num_windows * actual_len,)
-            sum_start = cumsum[flat_start].reshape(num_windows, actual_len, dim)
-
-            means = (sum_end.unsqueeze(0) - sum_start) / counts.unsqueeze(
-                -1
-            )  # (W, actual_len, dim)
-
-        return means
+    def sensory_history(self, history):
+        # One row per earlier lesson. Share the learned relative spans and
+        # mixture with embedding tangling, without treating lessons as tokens.
+        widths = self._build_window_tensor()
+        scale = (history.shape[0] - 1) / max(1, self.numTokensPerStep - 1)
+        spans = 1 + (widths - 1) * scale
+        views = fractional_means(history, spans, history.shape[0])
+        return (views * self._mixture(self.embed_cerebellum)[:, None]).sum(0)
 
     # ── Public interface (mirrors TANGLING.refine exactly) ────────────────────
 
     @torch.no_grad()
-    def repair_collapsed_projections(self):
-        """Revive checkpoint stages that lost most of their independent channels."""
-        repaired = set()
-        generator = torch.Generator(device="cpu").manual_seed(7201)
+    def collapsed_projection_stages(self):
+        """Diagnose low channel diversity without replacing learned parameters."""
+        collapsed = set()
         for stage in ("embed", "neuron", "memory"):
             down = getattr(self, f"{stage}_proj_down")
             up = getattr(self, f"{stage}_proj_up")
@@ -250,15 +217,8 @@ class MINI_INN_TANGLING(nn.Module):
             up_channels = torch.unique(up.weight.detach().cpu().T.contiguous(), dim=0).shape[0]
             if min(down_channels, up_channels) * 2 >= width:
                 continue
-            for projection in (down, up):
-                bound = 1 / math.sqrt(projection.in_features)
-                weights = torch.empty(projection.weight.shape, dtype=projection.weight.dtype)
-                weights.uniform_(-bound, bound, generator=generator)
-                projection.weight.copy_(weights)
-            # The old input bias pushed the collapsed GELU channels below zero.
-            getattr(self, f"{stage}_norm").bias.zero_()
-            repaired.add(stage)
-        return repaired
+            collapsed.add(stage)
+        return collapsed
 
     def mix_chronology(self, neurons, modulation):
         """Mix ordinary activity with the change requested by chronology."""
@@ -355,9 +315,7 @@ class MINI_INN_TANGLING(nn.Module):
             # softplus(param) + 1e-3 is always > 1e-3 and always finite — no division needed.
             # param → -∞: sharpness → 1e-3 (near-uniform, fully collaborative)
             # param → +∞: sharpness → param (linear growth, arbitrarily competitive)
-            sharpness = F.softplus(self.window_softmax_temperature) + 1e-3
-            log_w = torch.log(torch.sigmoid(cerebellum) + 1e-12)
-            soft_weights = F.softmax(log_w * sharpness, dim=0)  # (W,)
+            soft_weights = self._mixture(cerebellum)
 
             # Store for stats (detached; no GPU→CPU sync here)
             setattr(self, f"{stage_name}_cerebellumSoft", soft_weights.detach())

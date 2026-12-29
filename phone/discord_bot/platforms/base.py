@@ -8,7 +8,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from ..utils import to_british_english
 
 
 @dataclass
@@ -59,7 +58,7 @@ class PlatformContext:
         await self.bot.platform_send_message(
             self.message.platform,
             self.message.channel_id,
-            to_british_english(str(content or "")),
+            str(content or ""),
         )
 
     async def reply(self, content: str):
@@ -67,7 +66,7 @@ class PlatformContext:
         await self.bot.platform_reply_message(
             self.message.platform,
             self.message,
-            to_british_english(str(content or "")),
+            str(content or ""),
         )
 
 

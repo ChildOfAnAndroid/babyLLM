@@ -19,7 +19,6 @@ from twitchio.ext import commands as twitch_commands
 from config import twitch_channel
 from secret import SECRETtwitchTokenSECRET
 
-from ..utils import normalise_embed_british_english, to_british_english
 from .base import PlatformAdapter, PlatformContext, PlatformMessage
 
 # Try to import new required Twitch credentials (TwitchIO v3+)
@@ -774,7 +773,7 @@ class TwitchBot(twitch_commands.Bot):
             target_channel, user_name
         )
         reply_method = getattr(ctx, "reply", None)
-        text = to_british_english(f"@{user_name} {message}")
+        text = f"@{user_name} {message}"
         if callable(reply_method):
             await reply_method(text)
         else:
@@ -790,7 +789,7 @@ class TwitchBot(twitch_commands.Bot):
             target_channel
         )
         reply_method = getattr(ctx, "reply", None)
-        text = to_british_english(f"@{user_name} {message}")
+        text = f"@{user_name} {message}"
         if callable(reply_method):
             await reply_method(text)
         else:
@@ -1370,15 +1369,12 @@ class TwitchAdapter(PlatformAdapter):
                     color=0x9146FF,  # Twitch purple
                 )
                 embed.set_footer(text="Twitch → Discord")
-                embed = normalise_embed_british_english(embed)
                 await discord_channel.send(embed=embed)
                 print("[Twitch→Discord] Raid notification sent!")
 
             except ImportError:
                 # Fallback to plain text
-                message = to_british_english(
-                    f"🎉 **Twitch Raid!** {raider_name} brought {viewer_count} viewers to {channel_name}!"
-                )
+                message = f"🎉 **Twitch Raid!** {raider_name} brought {viewer_count} viewers to {channel_name}!"
                 await discord_channel.send(message)
 
         except Exception as e:
@@ -1439,7 +1435,7 @@ class TwitchAdapter(PlatformAdapter):
             message += f" note={note}"
 
         try:
-            await self.bot._discord_debug(to_british_english(message))
+            await self.bot._discord_debug(message)
         except Exception as e:
             print(f"[TwitchAdapter] Link debug post failed: {e}")
 
@@ -1538,6 +1534,14 @@ class TwitchAdapter(PlatformAdapter):
         if not users:
             return None
         return users[0]
+
+    def chat_subscription_count(self):
+        if self.twitch_bot is None:
+            return 0
+        return sum(
+            getattr(sub, "type", None) == eventsub.SubscriptionType.ChannelChatMessage
+            for sub in self.twitch_bot.websocket_subscriptions().copy().values()
+        )
 
     def _find_live_subscription_ids_for_broadcaster(self, broadcaster_user_id: str):
         """Find active websocket EventSub subscription IDs for one broadcaster."""
@@ -1974,7 +1978,7 @@ class TwitchAdapter(PlatformAdapter):
         *, generated: bool = False, sample_trace=(),
         retain_generated_context: bool = False,
     ):
-        content = to_british_english(str(content or ""))
+        content = str(content or "")
         login = self._normalize_channel_name(channel_name)
         if self.is_baby_stream_channel(login) and (
             content.lstrip().startswith("!") or (generated and not reply_to_message_id)
@@ -2159,9 +2163,7 @@ class TwitchAdapter(PlatformAdapter):
                 target_channel = user_name
                 if not target_channel or target_channel == "unknown":
                     await _reply_or_send(
-                        to_british_english(
-                            "@unknown i couldn't work out your channel name from twitch auth."
-                        )
+                        "@unknown i couldn't work out your channel name from twitch auth."
                     )
                     return
 
@@ -2171,7 +2173,7 @@ class TwitchAdapter(PlatformAdapter):
                 else:
                     _, message = await self.deauthorize_channel(target_channel)
 
-                await _reply_or_send(to_british_english(f"@{user_name} {message}"))
+                await _reply_or_send(f"@{user_name} {message}")
                 return
 
             # Check if command is allowed
@@ -2180,9 +2182,7 @@ class TwitchAdapter(PlatformAdapter):
                     return
                 # Prefer threaded reply when available; fall back to plain send.
                 await _reply_or_send(
-                    to_british_english(
-                        f"sorry! {command_name} is too complex for twitch chat. try it on discord! :)"
-                    )
+                    f"sorry! {command_name} is too complex for twitch chat. try it on discord! :)"
                 )
                 return
 

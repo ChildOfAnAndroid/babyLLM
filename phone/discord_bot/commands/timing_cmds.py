@@ -14,7 +14,6 @@ from ..utils import (
     format_bby_amount,
     getTimeRant,
     howLongAgo,
-    normalise_embed_british_english,
     resolve_bby_timezone_name,
     style_gain,
 )
@@ -300,7 +299,7 @@ class TimingCog(MainCogCommandCog, name="Timing"):
             )
 
         embed.set_footer(text="use !bbysminks to roll for timing bonuses!")
-        await ctx.send(embed=normalise_embed_british_english(embed))
+        await ctx.send(embed=embed)
 
     @commands.command(name="bbysetzone")
     @track_command

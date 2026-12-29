@@ -112,3 +112,24 @@ def test_running_librarian_adopts_atomic_replacement_and_preserves_eos(tmp_path,
     library._icharis2_sampled.clear()
     asyncio.run(run_lesson())
     assert pairs_seen
+
+
+def test_lessons_and_training_buffer_use_british_spelling():
+    text = "my favorite color is gray"
+    expected = "my favourite colour is grey"
+    assert librarian_module.LIBRARIAN.prepare_training_message(text) == expected
+    bot = object.__new__(bot_module.BABYBOT_DISCORD)
+    bot.command_prefix = "!"
+    assert bot._sanitise_training_buffer_text(text) == expected
+
+
+def test_idle_observation_does_not_write_words_or_queue_lessons(tmp_path):
+    from phone.discord_bot.autonomy import AutonomyPlanner
+    added = []
+    bot = SimpleNamespace(training_queue=asyncio.Queue(), buffer=["hello"],
+                          babyLLM=SimpleNamespace(memoryFlux=.2),
+                          _training_buffer_add=lambda line, **kw: added.append(line) or True)
+    planner = AutonomyPlanner(bot, tmp_path / "planner.json")
+    asyncio.run(planner.maybe_act())
+    assert planner.last_observation["mem_flux"] == .2
+    assert not added and bot.training_queue.empty() and bot.buffer == ["hello"]

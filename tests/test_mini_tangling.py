@@ -13,22 +13,19 @@ def make_tangle(monkeypatch):
     return tangling.MINI_INN_TANGLING(counsellor, 8, _device="cpu")
 
 
-def test_repairs_collapsed_channels_without_reinitializing_healthy_stages(monkeypatch):
+def test_collapsed_channels_are_reported_without_changing_any_weights(monkeypatch):
     mini = make_tangle(monkeypatch)
-    assert mini.repair_collapsed_projections() == set()
-    healthy_projection = mini.embed_proj_down.weight.detach().clone()
+    assert mini.collapsed_projection_stages() == set()
     with torch.no_grad():
         mini.neuron_proj_down.weight.fill_(0.01)
         mini.neuron_norm.bias.fill_(-2)
         mini.neuron_out_norm.bias.fill_(0.25)
 
-    assert mini.repair_collapsed_projections() == {"neuron"}
-    assert mini.repair_collapsed_projections() == set()
-    assert mini.neuron_proj_down.weight.unique(dim=0).shape[0] == mini.MINI_NEURONS_LARGE
-    assert mini.neuron_proj_up.weight.unique(dim=1).shape[1] == mini.MINI_NEURONS_LARGE
-    torch.testing.assert_close(mini.neuron_norm.bias, torch.zeros(16))
-    torch.testing.assert_close(mini.neuron_out_norm.bias, torch.full((16,), 0.25))
-    torch.testing.assert_close(mini.embed_proj_down.weight, healthy_projection)
+    before = {k: v.clone() for k, v in mini.state_dict().items()}
+    for _ in range(2):
+        assert mini.collapsed_projection_stages() == {"neuron"}
+    for k, v in mini.state_dict().items():
+        assert torch.equal(v, before[k])
 
 
 def test_chronology_update_needs_neuron_activity_and_trains_the_bottleneck(monkeypatch):
@@ -48,3 +45,14 @@ def test_chronology_update_needs_neuron_activity_and_trains_the_bottleneck(monke
     assert mini.neuron_proj_up.weight.grad.norm() > 0
     assert mini.neuron_norm.weight.grad is None
     assert mini.neuron_out_norm.weight.grad is None
+
+
+def test_tangling_widths_train_from_tokens_and_past_senses(monkeypatch):
+    mini = make_tangle(monkeypatch)
+    with torch.no_grad():
+        mini.logWindowSizes.fill_(0.15)
+    x = torch.arange(8.).view(-1,1).square()
+    for loss in [mini._causal_window_means(x, mini._build_window_tensor()).sum(),
+                 mini.sensory_history(x).sum()]:
+        grads = torch.autograd.grad(loss,(mini.logWindowSizes,mini.windowFractionality))
+        assert all(g.abs().min() > 0 for g in grads)

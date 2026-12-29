@@ -21,6 +21,7 @@ from typing import Callable, Iterator, Sequence
 import numpy as np
 import torch
 from numpy.lib.format import open_memmap
+from brain.LAYERS.byte_input import aligned, SourceIndex, SourceToken
 from tokenizers import (
     Tokenizer,
     models,
@@ -311,12 +312,13 @@ class LIBRARIAN:
 
     def tokenizeText(self, _text):
         with self.v_counsellor.infodump("tokenizeText") as ʕっʘ‿ʘʔっ:
-            ids = self.tokenizer.encode(_text)
+            ids, spans = aligned(self.tokenizer, _text)
             if debugPrints:
                 print(f"tokenizing: {_text}")
                 print(f"token ids: {ids}")
             return [
-                self.indexToToken.get(idx, self.unkToken) for idx in ids
+                SourceToken(self.indexToToken.get(idx, self.unkToken), raw)
+                for idx, raw in zip(ids, spans)
             ]  # Convert indexs back to strings
 
     def decodeIDs(self, _ids):
@@ -501,7 +503,8 @@ class LIBRARIAN:
                     if not text:
                         continue
                     text = _normalize_bracketed_handles_for_training(text)
-                    tokens = self.tokenizer.encode(text)
+                    ids, spans = aligned(self.tokenizer, text)
+                    tokens = [SourceIndex(i, raw) for i, raw in zip(ids, spans)]
                     if not tokens:
                         tail = text[-overlap:] if overlap else ""
                         continue
@@ -520,8 +523,9 @@ class LIBRARIAN:
                             yield tok
                         tail = ""
                 if tail:
-                    for tok in self.tokenizer.encode(tail):
-                        yield tok
+                    ids, spans = aligned(self.tokenizer, tail)
+                    for i, raw in zip(ids, spans):
+                        yield SourceIndex(i, raw)
         except FileNotFoundError:
             print(f"[WARN] Training data file not found during stream: {path}")
         except Exception as e:

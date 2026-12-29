@@ -52,19 +52,15 @@ if hasattr(torch, "set_default_device") and modelDevice.type != "mps":
 # Continuity Camera / iPhone, while this machine repeatedly confirms
 # index 0 as the working local camera.
 vision_device_index = 0
-vision_probe_indices = [0]
 vision_skip_indices = []
 vision_backend = None  # e.g. "avfoundation" on macOS
 vision_downsample = 32
-vision_step_interval = 2
 
 # === Audio Inputs ===
-# Set audio_device_index to force a specific input (None = default input device).
-audio_device_index = 2
-audio_sample_rate = 44100
-audio_frames_per_buffer = 1024
-audio_rms_scale = 10000.0
-audio_step_interval = 2
+# Exact input name only. None disables listening.
+audio_device_name = "MacBook Pro Microphone"
+audio_sample_rate = 48000
+audio_frames_per_buffer = 4800
 temp_step_interval = 10
 
 
@@ -210,7 +206,7 @@ learningRate = 0.0005  # // 0.00065 // 0.00005 // 0.0s001 //
 learningRateGOAL = 0.0005
 temperatureGOAL = 1.0
 temperatureSoftClampStrength = 0.04  # was effectively 0.4 in loss; 5x weaker so temp can drift without getting pinned
-optimizerName = "Sophia"  # //"Adan" # // "Adam" //~decoupled weights adam, helps avoid erasing learning by overfitting etc. // "Adam" //~good for initial fast training, likely to do overfitting stuff
+optimizerName = "Sophia"
 # activationFunction = gelu   # // leakyRelu // relu // relu6 // gelu //
 
 # gradientClipMaxNorm = 1.0
@@ -613,6 +609,68 @@ mostImportantStats += [
     "6M_memory2_4M_7_memoryGateScale",
     "6M_memory2_4M_1_shortDecay",
     "6M_memory2_4M_1_longDecay",
+]
+
+# Stats each layer really records, under the names it writes them.
+mostImportantStats += [
+    # TANGLING (writes MINI_TANGLE_*; per-window values are in the cerebellum display)
+    "MINI_TANGLE_embed_gate",
+    "MINI_TANGLE_embed_norm",
+    "MINI_TANGLE_neuron_gate",
+    "MINI_TANGLE_neuron_norm",
+    "MINI_TANGLE_memory_gate",
+    "MINI_TANGLE_memory_norm",
+    # SCRATCHPAD
+    "SCRATCH_read_temperature",
+    "SCRATCH_retrieved_norm",
+    "SCRATCH_integrated_norm",
+    "SCRATCH_slot_usage_max",
+    "SCRATCH_slot_spread",
+    "SCRATCH_channel_spread",
+    "SCRATCH_temporal_mix",
+    "SCRATCH_gain_peak",
+    # CHRONOLOGY (rolling context, tangled with scratchpad reading and expected senses)
+    "AR_gate_mean",
+    "AR_gate_max",
+    "AR_braid_norm",
+    "AR_raw_neuron_norm",
+    "AR_gated_neuron_norm",
+    "AR_recall_norm",
+    "AR_expected_sense_mean",
+    "AR_expected_sense_min",
+    "AR_expected_sense_max",
+    # CHARACTERS
+    "B_charEmbed_OUT_norm",
+    "B_charEmbed_W_norm",
+    "B_charProj_W_norm",
+    "B_blendChar",
+    # SENSE HEAD (healthy logits roughly within +/-2)
+    "L_sens_logit_mean",
+    "L_sens_logit_std",
+    "L_sens_logit_absmax",
+    "L_sensPupil_w_norm",
+    "L_sensPupil_b_norm",
+    # LOGIT NORM LAYER and final logits (7L_x_final_norm is never recorded)
+    "7L_5_logitNorm_weight_norm",
+    "7L_5_logitNorm_weight_mean",
+    "7L_5_logitNorm_weight_std",
+    "7L_5_logitNorm_bias_norm",
+    "7L_5_logitNorm_bias_mean",
+    "7L_5_logitNorm_bias_std",
+    "7B_x_FINALlogits_norm",
+    # MEMORY2, VOICE, GRADIENT
+    "B_floatMemory2Length",
+    "B_selfVoiceTrust",
+    "B_gradNormPreClip",
+    # GRADIENT (log10) reaching each learned window set and the scratchpad gates
+    "G_window_long_log10",
+    "G_window_short_log10",
+    "G_window_tangling_log10",
+    "G_window_tangling_fraction_log10",
+    "G_window_write_log10",
+    "G_window_erase_log10",
+    "G_window_pixel_log10",
+    "G_window_timing_log10",
 ]
 
 allRecordedOtherStats = ["l"]

@@ -63,13 +63,121 @@ def diagnose_checkpoint_attention() -> bool:
     return unstable
 
 
+def diagnose_senses_and_slots():
+    """Inspect saved tensors on CPU without starting a model or chat session."""
+    import torch.nn.functional as F
+
+    state = torch.load(modelFilePath, weights_only=True, map_location="cpu", mmap=True)
+    d = state.get("model_state_dict", state)
+
+    def spectrum(label, matrix):
+        singular = torch.linalg.svdvals(matrix.double())
+        energy = singular.square()
+        share = (energy[0] / energy.sum()).item() if energy.sum() else 0.
+        print(f"{label}  largest={singular[0]:.5g}  smallest={singular[-1]:.5g}  "
+              f"first energy share={share:.9f}")
+
+    # A signed cue contributes a difference of columns. Probe the full
+    # nonlinear route at several synthetic backgrounds, including the gate.
+    w = d["sensoryEmbed.2.weight"]
+    spectrum("whole projection", w)
+    gate = d["sensory_gate"].sigmoid()
+    pairs = (("sound", 0, 9), ("sight/context", 18, 13), ("history", 44, 22))
+    for label, start, size in pairs:
+        diff = w[:, start:start+size] - w[:, start+size:start+2*size]
+        spectrum(label, diff)
+    for level in (0., .5, 1.):
+        adjusted = 10 * (level*d["sensory_scale"].sigmoid() + d["sensory_bias"].sigmoid() - .5)
+        hidden = F.linear(adjusted, d["sensoryEmbed.0.weight"], d["sensoryEmbed.0.bias"]).tanh()
+        cues = hidden.new_zeros(89, hidden.numel())
+        for label, start, size in pairs:
+            eye = torch.eye(size) * .1
+            for i, sign in enumerate((1, -1)):
+                j = 1 + 44*i + start//2
+                cues[j:j+size, start:start+2*size] = sign * torch.cat((eye, -eye), 1)
+        # Double precision separates true attenuation from float32 roundoff.
+        for dtype in (torch.float64, torch.float32):
+            weights = w.to(dtype)
+            bias = d["sensoryEmbed.2.bias"].to(dtype)
+            base = F.linear(hidden.to(dtype), weights, bias)
+            delta = F.linear(cues.to(dtype), weights)
+            def norm(z):
+                return F.layer_norm(z, (w.shape[0],), d["sensoryEmbed_norm.weight"].to(dtype),
+                                    d["sensoryEmbed_norm.bias"].to(dtype))
+            ordinary = norm(F.linear(hidden.to(dtype) + cues.to(dtype), weights, bias))
+            # Counterfactual only. Same weights and no added gain. Carry the
+            # signed component around the background normalisation.
+            alternative = norm(base) + delta
+            for route, pre in (("current", ordinary), ("separate", alternative)):
+                out = gate * 10 * pre.tanh()
+                changes = (out[1:45] - out[45:]) / 2
+                ratios = []
+                for label, start, size in pairs:
+                    block = changes[start//2:start//2+size]
+                    ratios.append(f"{label}={block.norm(dim=1).median()/out[0].norm():.4g}")
+                print(f"background={level} {dtype} {route} median change / baseline", *ratios)
+    # Identical coordinates reduce the addressing calculation to one scalar
+    # per slot. Compare the current rule with a gated shift on the same stream.
+    sp = {k.removeprefix("scratchpad."): v.double() for k, v in d.items()
+          if k.startswith("scratchpad.")}
+    width = sp["write_value.weight"].size(0)
+    temp = sp["read_temperature"].abs()
+    for name in ("project_down", "write_value", "write_key", "read_query", "erase_query"):
+        for suffix in ("weight", "bias"):
+            v = sp[name+"."+suffix]
+            if not torch.equal(v, v[:1].expand_as(v)):
+                print(f"{name} rows have differentiated. Skipping tied-coordinate probe.")
+                return
+    print(f"scratchpad temperature={temp.item():.5g}")
+    from brain.LAYERS.scratchpad import temporal_mix, write_slots
+
+    def slot_probe(stream, shift):
+        slots = torch.zeros(256, dtype=torch.double)
+        for x in stream:
+            def project(name):
+                return x * sp[name+".weight"][0].sum() + sp[name+".bias"][0]
+            def address(query):
+                return (width * query * slots / temp).softmax(0)
+            amount = project("write_gate").sigmoid() * sp["write_strength"].sigmoid()
+            value = project("write_value")
+            weights = address(project("write_key"))
+            query = x * sp["write_query.weight"][:2].sum(1) + sp["write_query.bias"][:2]
+            mix = temporal_mix(query, None) if shift else 0.
+            slots = write_slots(slots[:, None], value.reshape(1, 1), weights[None, :],
+                                amount, mix).flatten()
+            erase = project("erase_gate").sigmoid() * sp["erase_strength"].sigmoid()
+            slots = slots * (1-erase*address(project("erase_query")))
+        q = project("read_query")
+        read = address(q)
+        # Sensitivity of one retrieved coordinate to a shared query change.
+        sensitivity = width / temp * (read @ (slots - read @ slots).square())
+        return slots, read, sensitivity
+
+    stream = (.25, -.5, .125, .75)
+    for shift in (False, True):
+        rule = "learned shift, neutral colour" if shift else "content only"
+        slots, read, sensitivity = slot_probe(stream, shift)
+        reverse, _, _ = slot_probe(stream[::-1], shift)
+        silent, _, _ = slot_probe((0.,) * len(stream), shift)
+        print(f"{rule}  slot spread={slots.max()-slots.min():.5g}  "
+              f"read range={read.max()-read.min():.5g}  sensitivity={sensitivity:.5g}  "
+              f"order effect on centred slots={((slots-slots.mean())-(reverse-reverse.mean())).norm():.5g}  "
+              f"zero input spread={silent.max()-silent.min():.5g}")
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
     "--checkpoint-only",
     action="store_true",
     help="Inspect attention weights on CPU without constructing BabyLLM.",
 )
+parser.add_argument("--senses-and-slots", action="store_true",
+                    help="Probe saved sensory weights and synthetic scratchpad writes on CPU.")
 args = parser.parse_args()
+
+if args.senses_and_slots:
+    diagnose_senses_and_slots()
+    raise SystemExit(0)
 
 if args.checkpoint_only:
     raise SystemExit(1 if diagnose_checkpoint_attention() else 0)

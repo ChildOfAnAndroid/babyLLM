@@ -186,15 +186,15 @@ def test_chat_response_decodes_bpe_newline_while_trace_keeps_marker():
     ).read_text(encoding="utf-8")
 
 
-def test_english_hint_no_longer_injects_newline_style_instruction():
-    method = method_from_source(
-        "phone/discord_bot/cog.py",
-        "_ensure_british_english_prompt_hint",
-        {},
-    )
-    prompt = method(SimpleNamespace(), "babyllm:")
-    assert "british english" in prompt
-    assert "line breaks are allowed" not in prompt
+def test_chat_cue_preserves_spelling_without_style_instructions():
+    path = "phone/discord_bot/cog.py"
+    suffix = method_from_source(path, "_ensure_baby_prompt_suffix", {})
+    source = (ROOT / path).read_text().lower()
+    assert "british_english_prompt_hint" not in source
+    assert "use british english spellings" not in source
+    message = "charis: favorite colour, favourite color"
+    for ending in ("", "\nbabyllm: "):
+        assert suffix(SimpleNamespace(), message + ending) == message + "\nbabyllm: "
 
 
 def test_hard_eos_stops_before_minimum_and_preserves_partial_reply():

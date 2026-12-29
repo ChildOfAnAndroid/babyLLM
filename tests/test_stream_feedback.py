@@ -88,3 +88,46 @@ def test_legacy_optimizer_keeps_its_moments_when_the_sensor_group_is_added():
     shell.optimizer.load_state_dict(saved)
     torch.testing.assert_close(shell.optimizer.state[anchor]["exp_avg"], old.state[anchor]["exp_avg"])
     assert all(param not in shell.optimizer.state for param in shell.stream_feedback.parameters())
+
+
+def test_chat_uses_lesson_pulse_without_advancing_training(monkeypatch):
+    from school.staffroom.tutor import TUTOR
+    from phone.discord_bot import cog
+
+    tutor = object.__new__(TUTOR)
+    vars(tutor).update(device="cpu", numTokensPerStep=269, trainingStepCounter=0,
+        totalTokenPerfectRate=0, tokenPerfectRate=0, stepLossFloat=0,
+        tokenLevelCorrect=[], tokenLevelLosses=[], averageRecentLoss=4.2,
+        lastRunLoss=4.2, totalAvgLoss=4.2, totalAvgAbsDelta=0, totalAvgDelta=0,
+        perfectionistPassRate=80, _ext_col_cache=None, _stream_colour_input=None,
+        sensory_bus=None, _pixel_cpu=torch.zeros(3), _pixel_buf=torch.zeros(3))
+    seen = []
+    def sample(ids, *, _pixel, **kwargs):
+        seen.append(_pixel)
+        return torch.zeros(1, 2), torch.tensor(1)
+    bot = SimpleNamespace(tutor=tutor, babyName="bby", buffer=[],
+        performance_monitor=SimpleNamespace(record_metric=lambda *a, **k: None),
+        babyLLM=SimpleNamespace(eval=lambda: None, forward_and_sample=sample),
+        librarian=SimpleNamespace(tokenizer=SimpleNamespace(encode=lambda s: [0]),
+            decodeIDs=lambda ids: "hi", tokenToIndex={}, indexToToken=["a", "b"]))
+    monkeypatch.setattr(cog, "modelDevice", "cpu")
+    monkeypatch.setattr(cog, "skipPixels", False)
+    def chat():
+        seen.clear()
+        _, error = cog.babyBot_DISCORD_COG._generate_response_blocking(
+            SimpleNamespace(bot=bot), "hi", 2)
+        assert not error
+        assert len(seen) == 2
+    chat()
+    assert not torch.equal(*seen)
+    torch.testing.assert_close(seen[0], tutor.getPixelForStep(0))
+    saved = tutor._pixel_float_rgb, tutor._pixel_buf.clone()
+    tutor.tokenLevelCorrect.append(1)
+    tutor.tokenLevelLosses.append(2.)
+    chat()
+    assert tutor._pixel_float_rgb == saved[0]
+    assert torch.equal(tutor._pixel_buf, saved[1])
+    torch.testing.assert_close(seen[0], tutor.getPixelForStep(1))
+    monkeypatch.setattr(cog, "skipPixels", True)
+    chat()
+    assert seen == [None, None]
